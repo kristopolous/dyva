@@ -951,6 +951,7 @@ def save_settings(extra=None):
                  "worker_max": WORKER_MAX, "worker_max_failover": WORKER_MAX_FAILOVER, "tool_resume": TOOL_RESUME, "race_watchdog": RACE_WATCHDOG,
                  "strip_enabled": STRIP_ENABLED, "strip_after_hosts": STRIP_AFTER_HOSTS, "strip_after_secs": STRIP_AFTER_SECS, "strip_keep_last": STRIP_KEEP_LAST,
                  "min_count": MIN_COUNT, "local": _LOCAL, "explore": EXPLORE_MODE, "hide_dyva": HIDE_DYVA,
+                 "lazy_tiers": LAZY_TIERS, "reputation_cache_ttl": REPUTATION_CACHE_TTL,
                  "admin_pw": ADMIN_PW, "model_list": MODEL_LIST, "model_list_on": MODEL_LIST_ON,
                  "aliases": ALIASES_TEXT,
                  "cloudskip": sorted(CLOUD_SKIP), "base_path": BASE_PATH,
