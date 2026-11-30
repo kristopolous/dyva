@@ -216,6 +216,8 @@ def _common(monkeypatch):
     monkeypatch.setattr(dyva, "_register_worker", _reg)
     monkeypatch.setattr(dyva, "_unregister_worker", _unreg)
     monkeypatch.setattr(dyva, "broadcast_activity", _bcast)
+    # default: no audio-LLM supply, so these fish-path tests race only what they seed
+    monkeypatch.setattr(dyva, "_find_audio_llm_hosts", lambda: [])
 
 
 def _stub_race(monkeypatch, result):

@@ -4548,22 +4548,53 @@ GRADIO_TAXONOMY_FILE = os.path.join(os.path.dirname(__file__), "gradio-taxonomy.
 
 
 def _gradio_summary(cfg, host=None):
-    """The bits of a Gradio /config that say what the app is for."""
+    """The bits of a Gradio /config that say what the app is for — and how to call it.
+
+    `endpoints` is the load-bearing addition: for each named, input-taking dependency it
+    records the component-TYPE signature (`in`/`out`) plus the non-primary inputs' default
+    values. The endpoint name is arbitrary, but the signature is not — `in=[audio] out=[textbox]`
+    is ASR whatever it's called — so this is both the classification fingerprint (modality, which
+    splits ASR from TTS where the keyword taxonomy can't) and the recipe the caller needs to fill
+    the form. Inputless/unnamed deps (reset, js_fn) are UI noise and dropped."""
+    comps = {}
     labels = []
     for c in cfg.get("components", []) or []:
         if not isinstance(c, dict):
             continue
+        comps[c.get("id")] = c
         lab = (c.get("props") or {}).get("label")
         if isinstance(lab, str) and lab.strip():
             labels.append(lab.strip())
     api = [d.get("api_name") for d in (cfg.get("dependencies") or [])
            if isinstance(d, dict) and d.get("api_name")]
+
+    def _ctype(cid):
+        return (comps.get(cid) or {}).get("type")
+
+    def _cval(cid):
+        return ((comps.get(cid) or {}).get("props") or {}).get("value")
+
+    endpoints = []
+    for d in cfg.get("dependencies", []) or []:
+        if not isinstance(d, dict):
+            continue
+        an = d.get("api_name")
+        ins = d.get("inputs") or []
+        if not an or not ins:            # unnamed or inputless (UI) deps carry no capability
+            continue
+        endpoints.append({
+            "api_name": an,
+            "in": [_ctype(i) for i in ins],
+            "out": [_ctype(o) for o in (d.get("outputs") or [])],
+            "in_defaults": [_cval(i) for i in ins],
+        })
     return {
         "title": cfg.get("title"),
         "version": cfg.get("version"),
         "n_components": len(cfg.get("components", []) or []),
         "labels": list(dict.fromkeys(labels)),
         "api_names": list(dict.fromkeys(a for a in api if a)),
+        "endpoints": endpoints,
     }
 
 

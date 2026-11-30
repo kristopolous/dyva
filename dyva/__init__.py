@@ -19830,6 +19830,93 @@ async def _asr_transcribe(session, host, audio, sample_rate, language):
     return _asr_parse_text(raw)
 
 
+# ---- STT via audio-input LLMs: OpenAI /v1/audio/transcriptions -> chat -------
+# The fish `/v1/asr` supply is tiny and usually model-less, so transcription also taps
+# the pool's audio-input LLMs. They speak the OpenAI chat dialect dyva already fronts:
+# the audio rides as an `input_audio` content part (base64 + format) and the model returns
+# the transcript as chat text. Raced in the SAME handler as the fish hosts (mixed
+# transport), so a host that can't actually eat audio (an lmstudio build that only takes
+# text+image_url, a model-not-loaded 400) just fails its attempt like a model-less fish
+# host and the race moves on. Verified live: nemotron-omni transcribed a clip via this shape.
+_AUDIO_LLM_SERVICES = {"ollama", "vllm", "llama.cpp", "lmstudio", "sglang", "localai"}
+# model-name families that take audio INPUT; exclude the "omni" embedders (jina, rerankers)
+_AUDIO_LLM_RE = re.compile(
+    r"qwen2.*audio|qwen2\.5.*omni|qwen3.*omni|ultravox|voxtral|phi-4.*(?:multi|mm)"
+    r"|gemma.*audio|nemotron.*omni|rex-omni|audio.*instruct", re.I)
+_AUDIO_LLM_EXCLUDE_RE = re.compile(r"embed|retrieval|rerank", re.I)
+_TRANSCRIBE_PROMPT = ("Transcribe the audio verbatim. Output only the transcript text, "
+                      "with no preamble, commentary, or surrounding quotation marks.")
+_PREAMBLE_RE = re.compile(
+    r"^\s*(?:sure[,!.]?\s+)?(?:here(?:'s| is)\s+the\s+)?"
+    r"(?:transcription|transcript)\s*[:：\-]\s*", re.I)
+
+
+def _is_audio_llm_model(name):
+    """True if a model name looks like an audio-INPUT LLM (not an 'omni' embedder)."""
+    if not name or not isinstance(name, str):
+        return False
+    if _AUDIO_LLM_EXCLUDE_RE.search(name):
+        return False
+    return bool(_AUDIO_LLM_RE.search(name))
+
+
+def _find_audio_llm_hosts():
+    """(host, model) pairs for pool LLM hosts whose model looks audio-input capable.
+    Feed order; the mixed-transport race + reputation handle ranking and demote failures."""
+    out = []
+    for s in load_servers():
+        if s.get("service") not in _AUDIO_LLM_SERVICES:
+            continue
+        host = s.get("server") or (("http://" + s["host"]) if s.get("host") else None)
+        if not host:
+            continue
+        for m in (s.get("models") or []):
+            if _is_audio_llm_model(m):
+                out.append((host, m))
+                break
+    return out
+
+
+def _strip_transcript_preamble(text):
+    """Drop a 'Sure, here's the transcript:' lead-in and wrapping quotes the LLM may add."""
+    t = (text or "").strip()
+    t = _PREAMBLE_RE.sub("", t).strip()
+    if len(t) >= 2 and t[0] in "\"'“”" and t[-1] in "\"'“”":
+        t = t[1:-1].strip()
+    return t
+
+
+async def _audio_llm_transcribe(session, host, model, audio, language, fmt="wav"):
+    """POST one OpenAI chat request carrying the audio as an `input_audio` part and return
+    the transcript text. Raises _AsrError on a non-200, unreadable body, or empty transcript
+    (incl. the common 400 from a server whose build can't take audio content)."""
+    prompt = _TRANSCRIBE_PROMPT
+    lang = _asr_lang(language)
+    if lang != "auto":
+        prompt += f" The audio language is {lang}."
+    body = {"model": model, "stream": False, "temperature": 0,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "input_audio",
+                 "input_audio": {"data": base64.b64encode(audio).decode(), "format": fmt}}]}]}
+    url = host.rstrip("/") + "/v1/chat/completions"
+    timeout = aiohttp.ClientTimeout(total=ASR_TIMEOUT, sock_connect=CONNECT_TIMEOUT)
+    async with session.post(url, data=json.dumps(body).encode(), timeout=timeout,
+                            headers={"Content-Type": "application/json"}) as resp:
+        raw = await resp.read()
+        if resp.status != 200:
+            raise _AsrError(f"HTTP {resp.status}: {raw[:160].decode('utf-8', 'ignore')}")
+    try:
+        data = json.loads(raw.decode("utf-8", "ignore"))
+        content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content")
+    except Exception as e:
+        raise _AsrError(f"unreadable chat reply: {e}")
+    text = _strip_transcript_preamble(content if isinstance(content, str) else "")
+    if not text:
+        raise _AsrError("empty transcript")
+    return text
+
+
 def _host_has_class(host, classes):
     """True if any of a ComfyUI host's cached models classify into `classes`."""
     for s in load_servers():
@@ -22850,9 +22937,6 @@ async def handle_transcriptions(request):
     resp = await _check_local(request)
     if resp:
         return resp
-    if _msgpack is None:
-        return web.json_response(err_obj("speech-to-text needs the msgpack package "
-            "(pip install msgpack); install it and restart dyva"), status=503)
     try:
         reader = await request.multipart()
     except Exception:
@@ -22884,21 +22968,35 @@ async def handle_transcriptions(request):
         return web.json_response(
             err_obj("no audio uploaded (multipart field 'file')"), status=400)
 
-    hosts = _find_asr_hosts()
-    if not hosts:
+    # Two transports race together: fish `/v1/asr` (needs msgpack) and audio-input LLMs via
+    # chat. A host that can't actually transcribe (model-less fish, an lmstudio build that
+    # won't take audio, a model-not-loaded 400) just fails its attempt and the race moves on.
+    fish_hosts = _find_asr_hosts() if _msgpack is not None else []
+    audio_hosts = _find_audio_llm_hosts()
+    candidates = ([{"host": h, "transport": "fish", "model": "fish"} for h in fish_hosts]
+                  + [{"host": h, "transport": "audio", "model": m} for (h, m) in audio_hosts])
+    if not candidates:
         return web.json_response(err_obj("no speech-to-text host available"), status=503)
+    host_service = {}
+    for _e in candidates:
+        host_service.setdefault(_e["host"], "fish" if _e["transport"] == "fish" else "audio-llm")
 
     session = request.app["session"]
     label = f"stt: {len(audio) // 1024}KB"
     errors_list = []
 
-    async def attempt(host, wid, done):
+    async def attempt(entry, wid, done):
+        host = entry["host"]
         await broadcast_activity(host, ASR_KEY, "trying", f"trying: {host}@{label}", wid=wid)
         start = time.time()
         try:
-            # fish decodes the container (wav/mp3/…) itself; sample_rate is its resample
-            # target, so the request's 44100 default is fine for any uploaded file.
-            text = await _asr_transcribe(session, host, audio, 44100, language)
+            if entry["transport"] == "audio":
+                # audio-input LLM: the clip rides as an OpenAI `input_audio` chat part.
+                text = await _audio_llm_transcribe(session, host, entry["model"], audio, language)
+            else:
+                # fish decodes the container (wav/mp3/…) itself; sample_rate is its resample
+                # target, so the request's 44100 default is fine for any uploaded file.
+                text = await _asr_transcribe(session, host, audio, 44100, language)
         except (_AsrError, asyncio.TimeoutError, aiohttp.ClientError, OSError) as e:
             err = str(e) or type(e).__name__
             dur = time.time() - start
@@ -22912,19 +23010,19 @@ async def handle_transcriptions(request):
             return failed(err)
         dur = time.time() - start
         await broadcast_activity(host, ASR_KEY, "connected",
-            f"success: {host}@{label}", duration=dur, wid=wid, rmodel="fish")
+            f"success: {host}@{label}", duration=dur, wid=wid, rmodel=entry["model"])
         return accepted((host, text))
 
-    job_wid = await _register_worker(model or "*", len(hosts), lambda: None, kind="speech")
+    job_wid = await _register_worker(model or "*", len(candidates), lambda: None, kind="speech")
     result, _stopped, _tried, _tally = await _race_hosts(
-        hosts, attempt, ASR_KEY, job_wid=job_wid, host_of=lambda h: h, label=label)
+        candidates, attempt, ASR_KEY, job_wid=job_wid, host_of=lambda e: e["host"], label=label)
     if not result:
         await _unregister_worker(job_wid)
         detail = "; ".join(errors_list[:5]) or "all hosts failed"
         return web.json_response(err_obj(f"transcription failed: {detail}"), status=502)
     host, text = result
     await _unregister_worker(job_wid, ok=True)
-    headers = {"X-Dyva-Host": host, "X-Dyva-Service": "fish",
+    headers = {"X-Dyva-Host": host, "X-Dyva-Service": host_service.get(host, "audio-llm"),
                "Access-Control-Expose-Headers": "X-Dyva-Host, X-Dyva-Service"}
     if rfmt == "text":
         return web.Response(text=text, headers=headers, content_type="text/plain")
