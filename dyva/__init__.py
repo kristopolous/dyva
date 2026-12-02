@@ -7579,6 +7579,10 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
     _starved = [0]      # candidates skipped because another job held them
     _spent = [False]    # candidate list exhausted — the wave loop must stop, or the
                         # race never sees all(t.done()) and hangs
+    _iter_done = [False]  # the FRESH candidate iterator has been fully handed out.
+                        # Distinct from _spent: the pool is NOT spent while parked
+                        # busy/warming hosts still remain to retry — only when the
+                        # fresh sweep is done AND nothing is parked is it truly spent.
     # Cascade PERMITS: the number of FRESH servers we're allowed to have contacted so far.
     # The fanout releases `n` more per wave (1 during the hedge); a worker may only START a
     # new candidate while _started < _permit. This is what makes the search widen at the
@@ -7605,34 +7609,43 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
 
     def _take_item():
         # Called under iter_lock. Returns (item, waiting): a real item to attempt, or
-        # (None, True) = "nothing ready but retries are still pending, keep the worker
-        # alive", or (None, False) = "truly nothing left" (sets _spent). A parked
-        # warming host whose backoff has elapsed comes before a fresh candidate.
-        nonlocal tried
+        # (None, True) = "nothing ready but more may come, keep the worker alive", or
+        # (None, False) = "truly nothing left" (sets _spent).
+        #
+        # FRESH candidates come FIRST. We sweep the distinct pool before re-poking a
+        # parked (busy/warming) host, so a handful of leased-busy hosts churning in the
+        # retry queue can't starve the sweep — the exact bug behind "tried=602/907 but
+        # tally shows 3": the race spun on 3 busy hosts and never reached the other ~300.
+        # `tried` is NOT bumped here; it counts REAL attempts (incremented at the attempt
+        # site), so a host that is only ever taken-and-skipped for being leased never
+        # looks like a host we actually tried.
         now = time.time()
+        # 1) A FRESH candidate, once the fanout has released a permit for it (n per wave).
+        if not _iter_done[0] and _started[0] < _permit[0]:
+            try:
+                it = next(entry_iter)
+            except StopIteration:
+                _iter_done[0] = True
+            else:
+                _started[0] += 1
+                return it, False
+        # 2) Otherwise fill idle capacity with a parked host whose backoff has elapsed —
+        #    a warming host that's ready, or a leased host whose lease likely cleared.
         if retry_q:
             retry_q.sort(key=lambda e: e[0])
             if retry_q[0][0] <= now:
-                tried += 1
                 return retry_q.pop(0)[1], False
-        # Cascade gate: a FRESH contact may only start once the fanout has released a
-        # permit for it (n per wave). If we're at the permit ceiling, stay alive and
-        # re-poll — do NOT race ahead just because this slot is free. (Retries above
-        # re-front an already-contacted host and bypass this.)
-        if _started[0] >= _permit[0]:
+            return None, True          # parked but not ready yet — stay alive and poll
+        # 3) Nothing ready now. If the sweep is merely permit-gated (fresh candidates
+        #    remain), stay alive; only when the pool is fully handed out AND nothing is
+        #    parked to retry is the race genuinely spent.
+        if not _iter_done[0]:
             return None, True
-        try:
-            it = next(entry_iter)
-        except StopIteration:
-            if retry_q and now < _deadline:
-                return None, True
-            _spent[0] = True
-            return None, False
-        _started[0] += 1
-        tried += 1
-        return it, False
+        _spent[0] = True
+        return None, False
 
     async def worker():
+        nonlocal tried
         while not done.is_set():
             async with iter_lock:
                 item, _waiting = _take_item()
@@ -7687,6 +7700,9 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
                     "tps_pct": _fv.get("tps_pct"), "win_rate": _fv.get("win_rate"),
                     "fav_tps": _fv.get("tps")}
             race_log.append(_rec)
+            tried += 1              # a REAL attempt (host leased, about to run) — this,
+                                   # not a take or a retry re-pull, is what `tried` counts,
+                                   # so coverage/`spent` mean what they say.
             def _log_done(outcome_str, detail=None, tokens=None, _rec=_rec, _astart=_astart):
                 _rec["finish_time"] = time.time()
                 _rec["generation_time"] = _rec["finish_time"] - _astart
