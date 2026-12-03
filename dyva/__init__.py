@@ -23977,7 +23977,11 @@ async def _edit_read_request(request):
                 model = (await part.text()).strip()
             else:
                 params[name] = (await part.text()).strip()
-        return prompt, images, model, params
+        # Expand a `!name` routing alias (e.g. `!edit`) to its body, exactly as the
+        # JSON branch below does — the chat's edit_image tool posts multipart, so
+        # without this an alias reached the matcher literally ("no edit model
+        # matching '!edit'") while typing the alias BODY worked.
+        return prompt, images, expand_aliases(model, ALIASES) or None, params
 
     body = await request.json()
     prompt = str(body.get("prompt") or "").strip()

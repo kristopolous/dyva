@@ -1422,8 +1422,12 @@ body.dragging-image .hist-item{cursor:grabbing}
 #lightbox.open{display:flex}
 #lightbox img{max-width:90vw;max-height:78vh;border-radius:var(--r-lg)}
 #lightbox .cap{color:var(--text-2);font-size:var(--fs-md);max-width:90vw;overflow-wrap:anywhere;text-align:center}
-#lightbox .lb-btn{position:absolute;top:var(--sp-4);right:var(--sp-4);z-index:2;cursor:pointer;padding:6px 14px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--bg-inset);color:var(--text);font-size:var(--fs-sm);font-family:inherit}
+#lightbox .lb-actions{position:absolute;top:var(--sp-4);right:var(--sp-4);z-index:2;display:flex;gap:var(--sp-2);align-items:center}
+#lightbox .lb-btn{cursor:pointer;padding:6px 14px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--bg-inset);color:var(--text);font-size:var(--fs-sm);font-family:inherit}
 #lightbox .lb-btn:hover{border-color:var(--border-accent);color:var(--accent);background:var(--bg-sunken)}
+#lightbox .lb-btn.icon{padding:6px 8px;display:inline-flex;align-items:center;justify-content:center}
+#lightbox .lb-btn.icon svg{width:16px;height:16px;display:block}
+#lightbox .lb-btn.ok{border-color:var(--border-accent);color:var(--accent)}
 @media (max-width:520px){
   .settings-inner .rc-grid{grid-template-columns:1fr}
   /* Only the LONG controls drop below their help so it isn't crushed into a half-
@@ -10069,7 +10073,7 @@ document.getElementById('imgNext').addEventListener('click',function(){imgPageBy
 document.getElementById('imgSearch').addEventListener('input',function(){_imgPage=0;filterImgHistory()});
 var lightbox=document.createElement('div');
 lightbox.id='lightbox';
-lightbox.innerHTML='<img alt=""><div class="cap"></div><button type="button" id="lbEdit" class="lb-btn">Use as reference</button>';
+lightbox.innerHTML='<img alt=""><div class="cap"></div><div class="lb-actions"><button type="button" id="lbCopy" class="lb-btn icon" title="Copy prompt" aria-label="Copy prompt">'+COPY_SVG+'</button><button type="button" id="lbEdit" class="lb-btn">Use as reference</button></div>';
 document.body.appendChild(lightbox);
 var _lbSwallowClick=false;
 lightbox.addEventListener('click',function(){
@@ -10079,6 +10083,18 @@ lightbox.addEventListener('click',function(){
 // Pull the image you're looking at into the Edit pane's reference set, then
 // jump there. stopPropagation so this click doesn't close the lightbox first.
 lightbox.querySelector('#lbEdit').addEventListener('click',function(e){e.stopPropagation();_lbUseAsRef()});
+// Copy the prompt that made this image. Icon-only; hidden when the image has no
+// prompt (a chat-opened image). stopPropagation so it doesn't close the lightbox.
+lightbox.querySelector('#lbCopy').addEventListener('click',function(e){
+  e.stopPropagation();
+  var cb=this;
+  if(!_lbPrompt)return;
+  _copyText(_lbPrompt).then(function(ok){
+    if(!ok){cb.title='copy failed';return}
+    cb.classList.add('ok');cb.innerHTML=COPY_OK_SVG;cb.title='Copied';
+    setTimeout(function(){cb.classList.remove('ok');cb.innerHTML=COPY_SVG;cb.title='Copy prompt'},1200);
+  });
+});
 function _lbUseAsRef(){
   var im=lightbox.querySelector('img'),src=im&&im.src;
   if(!src)return;
@@ -10123,12 +10139,17 @@ document.addEventListener('keydown',function(e){
   if(e.key==='ArrowLeft'){e.preventDefault();stepLightbox(-1)}
   else if(e.key==='ArrowRight'){e.preventDefault();stepLightbox(1)}
 });
-function openLightboxSrc(src,cap){
+function openLightboxSrc(src,cap,prompt){
   lightbox.querySelector('img').src=src;
   lightbox.querySelector('.cap').textContent=cap||'';
+  // The copy-prompt button shows only when there's a prompt to copy, and resets
+  // its icon each open so a prior "Copied" flash never sticks.
+  _lbPrompt=prompt||'';
+  var cb=lightbox.querySelector('#lbCopy');
+  if(cb){cb.style.display=_lbPrompt?'':'none';cb.classList.remove('ok');cb.innerHTML=COPY_SVG;cb.title='Copy prompt';}
   lightbox.classList.add('open');
 }
-var _imgEntries=[],_lightboxAt=-1;
+var _imgEntries=[],_lightboxAt=-1,_lbPrompt='';
 // A lightbox opened from a chat message walks that conversation's images
 // instead of the gallery's — swiping into an unrelated grid would be worse
 // than not swiping at all.
@@ -10203,7 +10224,7 @@ function openLightbox(e,keepIndex){
   }
   var all=_visibleEntries();
   var pos=(_lightboxAt>=0&&all.length)?(' ('+(_lightboxAt+1)+'/'+all.length+')'):'';
-  openLightboxSrc('sdapi/v1/images/'+encodeURIComponent(e.file),bits.join(' · ')+pos);
+  openLightboxSrc('sdapi/v1/images/'+encodeURIComponent(e.file),bits.join(' · ')+pos,e.prompt||'');
 }
 // The caption is the asset name — the same string the tools take — so what
 // you are looking at and what you would type at the model are never two
