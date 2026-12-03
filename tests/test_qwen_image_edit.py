@@ -45,15 +45,21 @@ def test_single_unified_encode_node_with_all_required_inputs():
     assert "clip" in inp and "vae" in inp
 
 
-def test_reference_images_use_autogrow_list_not_flat_keys():
+def test_reference_images_use_autogrow_dotted_keys():
     g = _build(["ref0.png", "ref1.png"])
     enc = _node(g, "TextEncodeQwenImage21")
-    # COMFY_AUTOGROW_V3 `images` wants a LIST of image links. Flat image_1/image_2 keys PASS
-    # submit-validation but crash at execution ("unexpected keyword argument 'image_1'").
-    imgs = enc["inputs"].get("images")
-    assert isinstance(imgs, list) and len(imgs) == 2
-    assert not any(k.startswith("image_") for k in enc["inputs"])   # no flat keys
-    assert g[imgs[0][0]]["class_type"] == "LoadImage"
+    ins = enc["inputs"]
+    # `images` is a COMFY_AUTOGROW_V3 GROUP, not a real socket. In the /prompt wire
+    # format each reference is its own dotted sub-input `images.image_N` -> a LoadImage
+    # link (confirmed against the live node's /object_info and the official template's
+    # `images.image_1`/`images.image_2` slots). A bare `images` LIST is dropped by the
+    # server and the node runs zero-reference t2i (template min:0) — which is why the
+    # edit "rendered" while silently ignoring its input images.
+    assert "images" not in ins                                      # not the bare-group list
+    assert not any(k.startswith("image_") for k in ins)             # not flat image_N either
+    assert "images.image_3" not in ins                              # exactly the two refs
+    assert g[ins["images.image_1"][0]]["class_type"] == "LoadImage"
+    assert g[ins["images.image_2"][0]]["class_type"] == "LoadImage"
 
 
 def test_ksampler_takes_pos_neg_and_latent_from_the_one_node():
@@ -112,7 +118,8 @@ def test_explicit_aspect_forces_a_sized_empty_latent():
     assert _node(g, "KSampler")["inputs"]["latent_image"] == [
         next(k for k, v in g.items() if v["class_type"] == "EmptySD3LatentImage"), 0]
     # the reference still guides the result through the encode node's images input
-    assert isinstance(_node(g, "TextEncodeQwenImage21")["inputs"].get("images"), list)
+    # (the dotted autogrow sub-input), even though the latent now comes from the canvas
+    assert _node(g, "TextEncodeQwenImage21")["inputs"]["images.image_1"][0] in g
 
 
 def test_clip_prefers_qwen3vl_8b_not_minimax_encoder():

@@ -23706,13 +23706,16 @@ def _edit_workflow(plan, prompt, image_names, params=None, info=None):
                   "resolution": _res, "vae": VAE}
         enc_in.update(fam.get("encode_inputs") or {})
         if img_nodes:
-            # The references feed the node's COMFY_AUTOGROW_V3 `images` input as a LIST of
-            # image links — NOT flat image_1/image_2 keys. Flat keys PASS submit-validation
-            # but blow up at execution ("TextEncodeQwenImage21.execute() got an unexpected
-            # keyword argument 'image_1'"), which looked like a host problem and poisoned the
-            # host's edit reputation. Verified live: a list of links renders. (image1/2/3 ->
-            # none -> t2i; up to 16 refs supported.)
-            enc_in["images"] = list(img_nodes)
+            # `images` is a COMFY_AUTOGROW_V3 GROUP, not a plain socket. In the /prompt wire
+            # format each reference is its OWN dotted sub-input `images.image_N` -> an IMAGE
+            # link (confirmed against the live node's /object_info: the group's template names
+            # are image_1..image_16, and the official template wires LoadImages to slots
+            # literally named images.image_1 / images.image_2). A bare `images` LIST — or flat
+            # `image_1` keys — is not a real socket: the server drops it and the node runs
+            # zero-reference t2i (template min:0), so the edit renders while SILENTLY ignoring
+            # its input images. Up to 16 refs (_edit_plan caps n_images at max_images).
+            for i, ref in enumerate(img_nodes, 1):
+                enc_in[f"images.image_{i}"] = ref
         g["200"] = {"class_type": plan["encode"], "inputs": enc_in}
         # Output SHAPE. The node's own latent[2] follows the reference(s) — the right default
         # for an edit (and why a square reference gave a square result). But an EXPLICIT aspect
