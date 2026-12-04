@@ -3673,7 +3673,10 @@ function renderChatScope(){
 }
 function saveChat(chat){
   if(!chat||chat.id===undefined||chat.id===null)return;
-  _pendingSaves[String(chat.id)]=serializeChat(chat);
+  // Capture the identity bag NOW, at enqueue: a save must land under whoever was signed in when
+  // it was made, even if it flushes AFTER a login/logout has switched identity (else a chat typed
+  // as one user gets written under the next one — a cross-user provenance leak).
+  _pendingSaves[String(chat.id)]={body:serializeChat(chat),bag:_chatBag()};
   if(!_saveTimer)_saveTimer=setTimeout(flushSaves,250);
 }
 function flushSaves(){
@@ -3684,18 +3687,24 @@ function flushSaves(){
   _saveInFlight=true;var remaining=ids.length;
   function done(){if(--remaining<=0){_saveInFlight=false;if(Object.keys(_pendingSaves).length&&!_saveTimer)_saveTimer=setTimeout(flushSaves,50)}}
   ids.forEach(function(id){
-    var body=_pendingSaves[id];delete _pendingSaves[id];
+    var rec=_pendingSaves[id];delete _pendingSaves[id];
     try{
       var x=new XMLHttpRequest();x.open('POST','api/chats/'+encodeURIComponent(id),true);
-      x.setRequestHeader('Content-Type','application/json');_chatAuth(x);
-      x.onloadend=done;x.send(JSON.stringify(body));
+      x.setRequestHeader('Content-Type','application/json');
+      if(rec.bag){try{x.setRequestHeader('Authorization','Bearer '+rec.bag);}catch(e){}}  // bag captured at enqueue, NOT the current one
+      x.onloadend=done;x.send(JSON.stringify(rec.body));
     }catch(e){done()}
   });
 }
 function _beaconSave(){
   Object.keys(_pendingSaves).forEach(function(id){
-    try{if(navigator.sendBeacon)navigator.sendBeacon('api/chats/'+encodeURIComponent(id),new Blob([JSON.stringify(_pendingSaves[id])],{type:'application/json'}))}catch(e){}
-    delete _pendingSaves[id];
+    var rec=_pendingSaves[id];delete _pendingSaves[id];
+    // keepalive fetch, NOT sendBeacon: a beacon can't set Authorization, so it would save every
+    // pending (possibly private) chat anonymously -> leaked into the public feed. fetch(keepalive)
+    // survives pagehide AND carries the identity bag captured when the save was queued.
+    try{fetch('api/chats/'+encodeURIComponent(id),{method:'POST',keepalive:true,
+      headers:rec.bag?{'Content-Type':'application/json','Authorization':'Bearer '+rec.bag}:{'Content-Type':'application/json'},
+      body:JSON.stringify(rec.body)});}catch(e){}
   });
 }
 window.addEventListener('pagehide',_beaconSave);
@@ -5118,7 +5127,8 @@ var SLASH_COMMANDS=[
   {cmd:'info',     arg:'',         desc:'show which host and model answered'},
   {cmd:'list',     arg:'',         desc:'system prompt, tools, host and files for this chat'},
   {cmd:'next',     arg:'',         desc:'drop this model’s sticky host and move to the next one'},
-  {cmd:'retitle',  arg:'',         desc:'regenerate the chat title'},
+  {cmd:'retitle',  arg:'[title]',  desc:'set the chat title (blank asks the model to generate one)'},
+  {cmd:'search_chats', arg:'<query>', desc:'search your past chats for a word or phrase'},
   {cmd:'system',   arg:'[prompt]', desc:'set or show this chat’s system prompt'},
   {cmd:'test',     arg:'',         desc:'probe the hosts with the quick test and cull the bogus ones'},
   {cmd:'test-all', arg:'',         desc:'sweep: probe every not-yet-verified host for this model and cull all the bogus ones'}
@@ -5445,6 +5455,13 @@ function handleSlashCommand(text){
     }};
   }
   if(cmd==='retitle'){
+    if(arg){
+      // An explicit title is set verbatim — no model round-trip. Blank still asks the model.
+      currentChat.title=arg;
+      saveChat(currentChat);touchIndex(currentChat);renderSidebar();
+      info('Renamed to **'+escHtml(arg)+'**');
+      return true;
+    }
     var note=info('Asking the model for a title…','working');
     regenTitle(currentChat,null).then(function(res){
       if(res&&res.ok)note.set('Renamed to **'+escHtml(res.title)+'**');
@@ -5504,6 +5521,25 @@ function handleSlashCommand(text){
     return false;   // fall through: sweep-probe every not-yet-verified host and cull the bogus
   }else if(cmd==='list'||cmd==='listassets'||cmd==='assets'){
     info(chatSummaryMd());
+  }else if(cmd==='search_chats'||cmd==='search'){
+    // The same content search the model's search_chats tool runs — same endpoint, same scope
+    // (your own chats when signed in, the public feed otherwise), same snippet + #chat/ID open
+    // links — just surfaced as a composer note instead of going through the model.
+    if(!arg){info('What should I look for? `/search_chats <words>`.','err');return true;}
+    var snote=info('Searching your chats for “'+escHtml(arg)+'”…','working');
+    fetch('api/chats?q='+encodeURIComponent(arg)+'&scope='+_chatScope,{cache:'no-store',headers:_chatAuthHeaders()})
+      .then(function(r){return r.json()})
+      .then(function(d){
+        var hits=(d&&d.hits)||[];
+        if(!hits.length){snote.set('No chats mention “'+escHtml(arg)+'”.');return;}
+        var md=hits.map(function(h){
+          var i=idxOf(h.id),dt=(i>=0&&chatIndex[i].createdAt)?new Date(chatIndex[i].createdAt).toLocaleDateString():'';
+          return '- **'+(h.title||'untitled')+'**'+(dt?' · '+dt:'')+' — '+h.snippet+'  [open](#chat/'+h.id+')';
+        }).join('\n');
+        snote.set(hits.length+' chat'+(hits.length>1?'s':'')+' matching “'+escHtml(arg)+'”:\n'+md);
+      })
+      .catch(function(e){snote.set('Couldn’t search: '+escHtml(e.message),'err')});
+    return true;
   }else{
     info('Unknown command. Type `/` to see what there is.','err');
   }
@@ -6395,6 +6431,30 @@ async function runStream(chatId,chatCreated,chatTitle,model,msgs,bubble,depth,ex
               results.push({text:'Past chats matching "'+_cq+'" (newest first). Each line has a markdown [open](#chat/ID) link — show the user the ones that fit, each with its link:\n'+_ctxt,md:'`search_chats` "'+_cq.slice(0,60)+'" → '+_chits.length,keep:'[search_chats "'+_cq.slice(0,40)+'" → '+_chits.length+']'});
             }
           }catch(ex){if(ac.signal.aborted)return;results.push({text:'Could not search chats ('+ex.message+'). Try again shortly.'});}
+        }
+      }else if(fn.name==='read_chat'){
+        setStatus('reading chat…');
+        var _rid=String(args.id||'').trim();
+        if(!_rid){results.push({text:'Call read_chat again with "id" set (take it from a search_chats result link).'});}
+        else{
+          try{
+            var _rcr=await fetch('api/chats/'+encodeURIComponent(_rid),{cache:'no-store',signal:ac.signal,headers:_chatAuthHeaders()});
+            if(_rcr.status===404){results.push({text:'No chat with id '+_rid+' — it may be private to someone else, or deleted.',md:'`read_chat` '+_rid+' → not found'});}
+            else{
+              var _rcj=await _rcr.json();
+              var _rmsgs=(_rcj&&_rcj.messages)||[],_rdocs=(_rcj&&_rcj.documents)||[];
+              var _roff=Math.max(0,parseInt(args.offset,10)||0);
+              var _rcnt=parseInt(args.count,10);if(!(_rcnt>0))_rcnt=100;
+              var _rwin=_rmsgs.slice(_roff,_roff+_rcnt);
+              var _rend=Math.min(_roff+_rcnt,_rmsgs.length);
+              var _rbody=_rwin.map(function(m){return '['+(m.role||'?')+'] '+_msgPlain(m)}).join('\n\n');
+              var _rdt=_rdocs.map(function(d){return '### '+(d.title||'untitled')+(d.type?' ('+d.type+(d.language?'/'+d.language:'')+')':'')+'\n'+(d.content||'')}).join('\n\n');
+              var _rhdr='Chat “'+((_rcj&&_rcj.title)||'untitled')+'” — '+_rmsgs.length+' message'+(_rmsgs.length===1?'':'s')+(_rdocs.length?', '+_rdocs.length+' document'+(_rdocs.length===1?'':'s'):'')+'. Showing messages '+(_rmsgs.length?_roff+'–'+_rend:'0')+' of '+_rmsgs.length+'.';
+              results.push({text:_rhdr+(_rbody?'\n\n'+_rbody:'\n\n(no messages in this range)')+(_rdt?'\n\n--- Documents ---\n'+_rdt:''),
+                md:'`read_chat` '+_rid+' → '+_rwin.length+'/'+_rmsgs.length+' msgs'+(_rdocs.length?', '+_rdocs.length+' doc'+(_rdocs.length===1?'':'s'):''),
+                keep:'[read_chat '+_rid+' → msgs '+_roff+'–'+_rend+'/'+_rmsgs.length+(_rdocs.length?', '+_rdocs.length+' docs':'')+']'});
+            }
+          }catch(ex){if(ac.signal.aborted)return;results.push({text:'Could not read that chat ('+ex.message+'). Try again shortly.'});}
         }
       }else if(fn.name==='get_server_param'){
         setStatus('reading settings…');
@@ -7466,6 +7526,20 @@ var GET_DOC_SECTION_TOOL={type:'function',function:{name:'get_doc_section',descr
 // Search the user's OWN past conversations (the same chats the sidebar lists). Each hit
 // carries a short snippet and a markdown link to open that chat.
 var SEARCH_CHATS_TOOL={type:'function',function:{name:'search_chats',description:'Search the user’s past conversations for a word or phrase. Each hit comes back with a short context snippet and a markdown link to open that chat — use it when the user is trying to find or remember an earlier conversation.',parameters:{type:'object',properties:{query:{type:'string',description:'Words to look for across the user’s saved chats.'}},required:['query']}}};
+var READ_CHAT_TOOL={type:'function',function:{name:'read_chat',description:'Read a past conversation by its id (get the id from a search_chats result link). Returns a window of its messages — page through long chats with offset/count — plus any documents that chat created. The result reports the TOTAL message count so you know how much is left to read.',parameters:{type:'object',properties:{id:{type:'string',description:'The chat id to read (the ID in a search_chats [open](#chat/ID) link).'},offset:{type:'integer',description:'0-based message index to start at (default 0).'},count:{type:'integer',description:'How many messages to return (default 100).'}},required:['id']}}};
+// Flatten a message's content to plain text for read_chat: a string is itself; an OpenAI-style
+// content-parts array keeps the text parts and marks non-text (images) with a placeholder.
+function _msgPlain(m){
+  var c=m&&m.content;
+  if(typeof c==='string')return c;
+  if(Array.isArray(c))return c.map(function(p){
+    if(typeof p==='string')return p;
+    if(p&&typeof p.text==='string')return p.text;
+    if(p&&p.type&&String(p.type).indexOf('image')>=0)return '[image]';
+    return '';
+  }).filter(Boolean).join('\n');
+  return c==null?'':String(c);
+}
 // ADMIN tools (server enforces X-Admin-Key; a 403 means "not signed in to Settings").
 // get_server_param/set_server_param drive the existing /settings endpoint; set_server_param confirms first.
 // The settable whitelist + descriptions live here, so set_server_param can only touch these.
@@ -7542,7 +7616,7 @@ function buildTools(){
   if(hostOn)t.push(GET_LOCATION_TOOL);   // client-executed; browser prompts for permission
   if(agentsOn)t.push(SPAWN_TOOL);
   if(docsOn){t=t.concat(DOC_TOOLS);t.push(GET_SCREENSHOT_TOOL);}   // see the rendered document
-  if(dyvaOn){t.push(READ_PROJECT_DOCS_TOOL);t.push(GET_DOC_SECTION_TOOL);t.push(SEARCH_CHATS_TOOL);   // ask dyva about itself; find past chats
+  if(dyvaOn){t.push(READ_PROJECT_DOCS_TOOL);t.push(GET_DOC_SECTION_TOOL);t.push(SEARCH_CHATS_TOOL);t.push(READ_CHAT_TOOL);   // ask dyva about itself; find + read past chats
              t.push(GET_PARAM_TOOL);t.push(SET_PARAM_TOOL);t.push(DO_ACTION_TOOL);}                    // admin: settings + operator actions (server-gated)
   // No toggle of its own: it is the index for whatever media tools are on,
   // and useless without them.
@@ -11113,24 +11187,44 @@ function userLoginRender(){
   else{inn.style.display='none';out.style.display='';}
   renderChatScope();            // keep the sidebar's Private/Public toggle in sync with login
 }
+// A login or logout changes WHO owns new chats, but the in-memory chat state (the sidebar list,
+// the open transcript, queued saves) still belongs to the PREVIOUS identity. Transition it as a
+// unit so nothing leaks across the switch: flush the old identity's work first (each save carries
+// the bag it captured at enqueue), then drop the old list and open chat before the new identity's
+// list loads. Without this the prior user's chats linger in the sidebar — unopenable, because the
+// server scopes the content — which is exactly the "it's in my list but I can't click it" bug.
+function _flushOldIdentityChats(){
+  try{if(currentChat&&currentChat.messages&&currentChat.messages.length)saveChat(currentChat);}catch(e){}
+  flushSaves();
+}
+function _resetChatViewForIdentity(){
+  chatIndex=[];
+  currentChat={id:Date.now(),createdAt:Date.now(),title:'',model:document.getElementById('chatModel').value.trim(),messages:[],documents:[]};
+  renderMessages();renderSidebar();activeStatus=null;refreshSendButton();renderQueue();
+  activeDocId=null;hideDocPanel();refreshDocUI();location.hash='chat';
+}
 function userLoginSet(){
   var name=(document.getElementById('userLoginName').value||'').trim();
   var pass=(document.getElementById('userLoginPass').value||'').trim();
   var st=document.getElementById('userLoginStatus');
   if(!name){if(st){st.textContent='Pick a name first.';}return;}
+  _flushOldIdentityChats();      // persist the previous identity's work BEFORE we change identity
   try{localStorage.setItem('dyva_user',name);
     if(pass)localStorage.setItem('dyva_pass',pass);else localStorage.removeItem('dyva_pass');
   }catch(e){if(st){st.textContent='Could not save (storage blocked).';}return;}
   if(st)st.textContent='';
   document.getElementById('userLoginPass').value='';
   userLoginRender();
+  _resetChatViewForIdentity();   // start clean — the new identity's own list loads next
   setChatScope('private');       // signed in now — show your private chats
 }
 function userLoginClear(){
+  _flushOldIdentityChats();       // save the signed-in user's work before we sign them out
   try{localStorage.removeItem('dyva_user');localStorage.removeItem('dyva_pass');}catch(e){}
   var n=document.getElementById('userLoginName');if(n)n.value='';
   userLoginRender();
-  setChatScope('public');        // back to the public feed
+  _resetChatViewForIdentity();    // their chats must not linger in the public view
+  setChatScope('public');         // back to the public feed
 }
 try{userLoginRender();}catch(e){}
 // Live settings filter, same idea as a browser's settings search box: type to narrow
