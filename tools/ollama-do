@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -x
 export OLLAMA_HOST="$3"
-ollama "$1" "$2"
+exec ollama "$1" "$2"
