@@ -5833,8 +5833,9 @@ async function runStream(chatId,chatCreated,chatTitle,model,msgs,bubble,depth,ex
         var wurl=wq;if(!/^https?:\/\//i.test(wurl))wurl='https://'+wurl;
         setStatus('fetching '+wurl.replace(/^https?:\/\//,'').slice(0,40)+'\u2026');
         try{
+          var wmethod=/^curl$/i.test(String(args.method||'').trim())?'curl':undefined;
           var rw=await fetch('v1/web/fetch',{method:'POST',headers:{'Content-Type':'application/json'},
-                                             body:JSON.stringify({url:wurl}),signal:ac.signal});
+                                             body:JSON.stringify({url:wurl,method:wmethod}),signal:ac.signal});
           if(!rw.ok){
             var wm='HTTP '+rw.status;try{var jw=await rw.json();wm=jw.error||wm}catch(e){}
             results.push({text:'Could not fetch '+wurl+' ('+wm+'). Check the URL and call web again, or try a different page.',
@@ -7183,7 +7184,7 @@ function assetBackfill(chat){
   if(added)saveChat(chat);
   return added;
 }
-var WEB_TOOL={type:'function',function:{name:'web',description:'Access the live web. Pass a full URL (with http:// or https://) to READ that page — it comes back as text; if the URL is an image it is downloaded into the conversation for use with edit_image. Pass search terms instead to SEARCH the web — you get back a list of results (title, URL, snippet). Typical flow: search to find the page you need, then call web again with its URL to read it.',parameters:{type:'object',properties:{query:{type:'string',description:'A full URL to read (e.g. "https://example.com/page"), or search terms to look up (e.g. "best espresso machines 2026").'},name:{type:'string',description:'Only when reading an image URL: a short filename to save it under, e.g. "lady.jpg". Ignored otherwise.'}},required:['query']}}};
+var WEB_TOOL={type:'function',function:{name:'web',description:'Access the live web. Pass a full URL (with http:// or https://) to READ that page — it comes back as text; if the URL is an image it is downloaded into the conversation for use with edit_image. Pass search terms instead to SEARCH the web — you get back a list of results (title, URL, snippet). Typical flow: search to find the page you need, then call web again with its URL to read it.',parameters:{type:'object',properties:{query:{type:'string',description:'A full URL to read (e.g. "https://example.com/page"), or search terms to look up (e.g. "best espresso machines 2026").'},method:{type:'string',enum:['auto','curl'],description:'How to fetch a URL. "auto" (default) renders the page with a headless browser. Use "curl" to fetch raw bytes with no browser — the retry when an "auto" read comes back bot-blocked, empty, or a CAPTCHA/"enable JavaScript" wall; some sites serve plain curl fine. Ignored for searches.'},name:{type:'string',description:'Only when reading an image URL: a short filename to save it under, e.g. "lady.jpg". Ignored otherwise.'}},required:['query']}}};
 function _resultMetaMd(name,model,service,host){
   var bits=[];
   if(name)bits.push(name);

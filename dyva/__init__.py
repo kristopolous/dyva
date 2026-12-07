@@ -16243,12 +16243,12 @@ async def _session_search(session, userhash, query, limit=8):
 
 
 # --- Phase 2: the opt-in session tools (prefixed, injected, intercepted) --------------------
-# Named with a random prefix so they can never collide with a caller's own tool names. Injected
-# into a request's tool array only when BOTH gates hold: the caller is opted in (userhash) AND
-# already tool-calling (has client tools) — so plain and anonymous requests are untouched. A tool
-# call whose name carries the prefix is ours (run here); anything else is relayed to the client.
-# See brainstorm/user-account.md.
-SESSION_TOOL_PREFIX = "m4x1aaz40I9z"
+# Named with a random segment so they can never collide with a caller's own tool names, plus a
+# `dyva` marker so they read as ours in a tool list / trace. Injected into a request's tool array
+# only when BOTH gates hold: the caller is opted in (userhash) AND already tool-calling (has client
+# tools) — so plain and anonymous requests are untouched. A tool call whose name carries the prefix
+# is ours (run here); anything else is relayed to the client. See brainstorm/user-account.md.
+SESSION_TOOL_PREFIX = "m4x1aaz40I9z_dyva"
 SESSION_MAX_ROUNDS = 4   # anti-runaway cap on server-side session-tool loops per request
 
 
@@ -16257,17 +16257,24 @@ def _session_tool_defs():
     return [
         {"type": "function", "function": {
             "name": f"{SESSION_TOOL_PREFIX}_list_sessions",
-            "description": ("List the user's own previous saved conversations (most recent "
-                            "first), each with a title and id. Use when the user asks what you "
-                            "talked about before, or wants to see or revisit past sessions."),
+            "description": ("List the user's own previous dyva conversations (most recent first), "
+                            "each with a title and id. This is a NETWORK call to the dyva server's "
+                            "cross-system session store — NOT this harness/client's local history "
+                            "or any local-session tool; it returns the user's dyva chats from every "
+                            "device/app they've used dyva on. Use when the user asks what you talked "
+                            "about before, or wants to see or revisit past dyva sessions."),
             "parameters": {"type": "object", "properties": {
                 "limit": {"type": "integer",
                           "description": "Max sessions to return (default 10)."}}}}},
         {"type": "function", "function": {
             "name": f"{SESSION_TOOL_PREFIX}_search_sessions",
-            "description": ("Semantically search the user's own previous conversations for ones "
-                            "relevant to a query. Use when the user refers to something from a "
-                            "past conversation, e.g. 'what was that thing about routing?'."),
+            "description": ("Semantically search the user's own previous dyva conversations for "
+                            "ones relevant to a query. This is a NETWORK call to the dyva server's "
+                            "cross-system session store — NOT this harness/client's own search, "
+                            "file search, or any local-session tool; it searches the user's dyva "
+                            "chats from every device/app they've used dyva on. Prefer it over the "
+                            "harness's search when the user refers to something from a past dyva "
+                            "conversation, e.g. 'what was that thing about routing?'."),
             "parameters": {"type": "object",
                            "properties": {
                                "query": {"type": "string",
@@ -17212,9 +17219,25 @@ async def _web_save_image(session, url, ctype):
     return name, len(raw)
 
 
-async def web_fetch(session, url, timeout=WEB_FETCH_TIMEOUT):
+def _web_runner(method=None):
+    """Pick (name, path, runner_fn) for one fetch. Default: the best engine this
+    machine has (web_backend) — a headless browser when one is installed, so the
+    model reads what a person would see. method='curl' forces the raw-bytes curl
+    path instead: the escape hatch for pages that bot-block or JS-wall the headless
+    browser but serve plain curl fine. Forced curl does NOT fall back to a browser
+    (that would defeat the point). Any other/empty method is the default."""
+    if (method or "").strip().lower() == "curl":
+        return "curl", shutil.which("curl") or "", _fetch_curl
+    name, path = web_backend()
+    runner = {"lightpanda": _fetch_lightpanda, "chrome": _fetch_chrome}.get(
+        name, _fetch_curl)
+    return name, path, runner
+
+
+async def web_fetch(session, url, timeout=WEB_FETCH_TIMEOUT, method=None):
     """Read one explicit URL. Images are saved; everything else comes back as
-    text, rendered by whichever backend this machine has."""
+    text, rendered by whichever backend this machine has — or forced to curl with
+    method='curl' when a headless-browser fetch gets bot-blocked."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ComfyError("only http and https URLs can be fetched")
@@ -17226,9 +17249,7 @@ async def web_fetch(session, url, timeout=WEB_FETCH_TIMEOUT):
                 "status": status, "content_type": ctype,
                 "file": name, "bytes": size, "backend": "http"}
 
-    name, path = web_backend()
-    runner = {"lightpanda": _fetch_lightpanda, "chrome": _fetch_chrome}.get(
-        name, _fetch_curl)
+    name, path, runner = _web_runner(method)
     try:
         got = await runner(path, final, timeout)
     except (ComfyError, asyncio.TimeoutError, OSError) as e:
@@ -17259,9 +17280,12 @@ async def handle_web_fetch(request):
     summary: POST /v1/web/fetch — read an explicit URL as text, or save it if it is an image
     description: |
       Renders the page with the best engine installed — lightpanda, then a
-      headless Chrome, then curl — and returns readable text. An image URL is
-      downloaded into the generated-image store instead and reported by
-      filename, so it can be fed straight to `/v1/images/edits`.
+      headless Chrome, then curl — and returns readable text. Pass
+      `"method": "curl"` to force the raw-bytes curl path instead (no headless
+      browser), for pages that bot-block or JS-wall the browser engine but serve
+      plain curl fine. An image URL is downloaded into the generated-image store
+      instead and reported by filename, so it can be fed straight to
+      `/v1/images/edits`.
     responses:
       '200':
         description: '{"kind": "text", "text": ..., "backend": ...} or {"kind": "image", "file": ...}'
@@ -17280,10 +17304,11 @@ async def handle_web_fetch(request):
     url = (body.get("url") or request.query.get("url") or "").strip()
     if not url:
         return web.json_response({"error": "'url' is required"}, status=400)
+    method = (body.get("method") or request.query.get("method") or "").strip().lower() or None
     t0 = time.time()
     await broadcast_activity(url, "web", "trying", f"fetch: {url}")
     try:
-        out = await web_fetch(request.app["session"], url)
+        out = await web_fetch(request.app["session"], url, method=method)
     except ComfyError as e:
         await broadcast_activity(url, "web", "failure", f"fetch: {url} - {e}")
         return web.json_response({"error": str(e)}, status=502)
