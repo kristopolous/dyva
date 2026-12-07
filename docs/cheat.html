@@ -151,6 +151,7 @@ footer code{font-family:var(--mono);color:var(--code)}
       <table>
         <tr><td class="k"><code>&gt;N</code> <code>&lt;N</code></td><td class="v">Disk size, decimal (<code>gb</code>&nbsp;=&nbsp;1e9). <span class="eg"><code>&gt;10gb</code>, <code>&lt;700mb</code></span></td></tr>
         <tr><td class="k"><code>&gt;=N</code> <code>&lt;=N</code></td><td class="v">Inclusive bounds. <span class="eg"><code>qwen&nbsp;&lt;=4gb</code></span></td></tr>
+        <tr><td class="k"><code>;size&gt;N</code></td><td class="v"><b style="color:var(--ink)">Block form</b> &mdash; same predicate as a <code>;key&nbsp;op&nbsp;value</code> facet. <span class="eg"><code>qwen;size&gt;10gb</code> &equiv; <code>qwen&gt;10gb</code></span></td></tr>
         <tr><td class="k">units</td><td class="v"><code>kb</code> <code>mb</code> <code>gb</code> <code>tb</code> &mdash; the <code>b</code> is optional</td></tr>
       </table>
       <div class="note"><b>Keeps unknowns.</b> Narrowing a <em>name</em> by size keeps candidates whose size the backend never reported; a bare <code style="font-family:var(--mono)">&gt;10gb</code> returns only models known to satisfy it.</div>
@@ -163,6 +164,7 @@ footer code{font-family:var(--mono);color:var(--code)}
         <tr><td class="k"><code>&gt;YYYY</code></td><td class="v">Release date, year precision. <span class="eg"><code>qwen&gt;2026</code> = 2026 and newer</span></td></tr>
         <tr><td class="k"><code>&gt;YYYY-MM</code></td><td class="v">Month precision. <span class="eg"><code>&gt;2026-02</code></span></td></tr>
         <tr><td class="k"><code>&gt;=YYYY-MM-DD</code></td><td class="v">Day precision. <span class="eg"><code>&gt;2026-02-15</code></span></td></tr>
+        <tr><td class="k"><code>;date&gt;YYYY</code></td><td class="v"><b style="color:var(--ink)">Block form</b> &mdash; same predicate as a <code>;key&nbsp;op&nbsp;value</code> facet. <span class="eg"><code>qwen;date&gt;2026-02</code> &equiv; <code>qwen&gt;2026-02</code></span></td></tr>
       </table>
       <div class="note"><b>Drops unknowns.</b> Anything that can&rsquo;t be placed in time is excluded. Missing parts default to <code style="font-family:var(--mono)">01</code> (<code style="font-family:var(--mono)">2026</code>&nbsp;&rarr;&nbsp;<code style="font-family:var(--mono)">2026-01-01</code>). Dates come from the bundled leaderboard.</div>
     </div>
@@ -245,9 +247,10 @@ footer code{font-family:var(--mono);color:var(--code)}
 <b>term</b>        = [ capability "/" ] name? predicate*
 <b>name</b>        = text with * ? globs, opt. trailing $
 <b>predicate</b>   = size | date
-<b>size</b>        = (&lt;|&gt;|&lt;=|&gt;=) number unit
-<b>date</b>        = (&lt;|&gt;|&lt;=|&gt;=) year [-month [-day]]
+<b>size</b>        = ["size"] (&lt;|&gt;|&lt;=|&gt;=|=) number unit
+<b>date</b>        = ["date"] (&lt;|&gt;|&lt;=|&gt;=|=) year [-month [-day]]
 <b>facet</b>       = "caps=" cap ("," cap)*
+            | size | date                  <span style="opacity:.7">; block form, same predicate</span>
             | key (&lt;|&gt;|&lt;=|&gt;=|=) value
             | live|dead|cloud|nocloud|service|provider</code></pre>
         </div>

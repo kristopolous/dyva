@@ -400,14 +400,21 @@ option, see [`docs/syntax-query.md`](../docs/syntax-query.md); the full prose fo
   keeps candidates of **unknown** size when narrowing a name query (a backend
   that reports no size isn't silently dropped), but a bare positive size filter
   (`>10gb`) selects only models whose size is actually known to satisfy it — you
-  can't include what hasn't been measured. On the map, `;live`/`;dead`,
-  `;cloud`/`;nocloud`, `;<service>` and `;<provider>` meta tokens combine with
-  these on either side.
+  can't include what hasn't been measured. The same predicate can also be written
+  as a `;`-delimited block with an explicit `size` key — `qwen;size>10gb` is
+  identical to `qwen>10gb` — so it reads consistently alongside the host facets
+  below; the full operator set `< <= > >= =` applies either way (`=` is allowed
+  for symmetry but an exact-byte match is rarely what you want). On the map,
+  `;live`/`;dead`, `;cloud`/`;nocloud`, `;<service>` and `;<provider>` meta tokens
+  combine with these on either side.
 - **Release-date predicates** — `>`, `<`, `>=`, `<=` plus a date at any
   granularity: a bare year (`qwen>2026`), a month (`qwen>2026-02`), or a day
   (`>2026-02-15`). A 4-digit number after a `<`/`>` is unambiguously a year — a
   size needs a unit, so there's nothing to collide with — and spaces around the
-  operator are fine (`qwen > 2026`). It composes with size: `qwen>2026>5gb`. The
+  operator are fine (`qwen > 2026`). It composes with size: `qwen>2026>5gb`, and
+  like size it also takes a `;`-block key form — `qwen;date>2026-02` is identical
+  to `qwen>2026-02`, and the two block forms mix freely with host facets
+  (`qwen;date>2026-02;size>5gb;tps>40`). The
   rule is simple: any unspecified unit defaults to `01` (`2026` → `2026-01-01`,
   `2026-02` → `2026-02-01`), then the operator compares directly — so `>2026` is
   "2026 and newer" and `<2026` is "before 2026". Dates are matched fuzzily against a
@@ -434,7 +441,10 @@ option, see [`docs/syntax-query.md`](../docs/syntax-query.md); the full prose fo
   standing requirement on a qwen search. Each facet is one indexed `host_status`
   lookup; a query with no `;` never touches the DB. A reputation that's thin or
   cold simply returns little — the predicate is only as good as the data behind
-  it, which is why it wants a mature database to shine.
+  it, which is why it wants a mature database to shine. Two keys are reserved: a
+  `;size…` or `;date…` block is **not** a host-status lookup but the model's own
+  size/date predicate above, so it filters the model rather than the host (and a
+  future `host_status` column of that name can never shadow it).
 - **Capability override (`;caps=…`)** — by default dyva *infers* the capabilities a
   request needs from its messages: an attached image requires a `vision` model,
   `tool_calls` require `tools`, audio requires `audio`. A custom app built on dyva can

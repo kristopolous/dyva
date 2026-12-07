@@ -9,16 +9,19 @@
 
 ---
 
+## Look, readmes are exhausting. Dyva is Free AI
+There's a [demo server](https://9ol.es/11434).
+
+$0.00 is a powerful number. Read on if you want, the docs are human written.
 
 https://github.com/user-attachments/assets/9417c9fc-2e13-4844-9b17-5fc4cdbefcee
 
 
 [Join the Discord for feature announcements](https://discord.gg/tw3Fsq4mqb)
 
-**Dyva** is a dynamic proxy that routes to 
-[Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm), [LM Studio](https://lmstudio.ai/), [LocalAI](https://localai.io/), [SGLang](https://github.com/sgl-project/sglang), [KTransformers](https://github.com/kvcache-ai/ktransformers), [Axon](https://github.com/HaseebKhalid1507/axon), [ExLlamaV3](https://github.com/turboderp-org/exllamav3), [oMLX](https://github.com/jundot/omlx), [MLX](https://github.com/ml-explore/mlx), [llama.cpp](https://github.com/ggml-org/llama.cpp), [ds4 (DwarfStar)](https://github.com/antirez/ds4), [Colibrì](https://github.com/JustVugg/colibri), [Strata](https://github.com/Niko1221/Strata), [Fooocus](https://github.com/lllyasviel/Fooocus), [ComfyUI](https://comfy.org), [A1111 (stable-diffusion-webui)](https://github.com/AUTOMATIC1111/stable-diffusion-webui), [FishAudio](https://github.com/fishaudio), [Chatterbox](https://github.com/resemble-ai/chatterbox), and [Gradio](https://gradio.app/) hosts from [Shodan](https://www.shodan.io/), [ZoomEye](https://www.zoomeye.org/), [Censys](https://search.censys.io/), [Hunter.how](https://hunter.how/) and [FOFA](https://fofa.info/) with graceful failover, context-window scaling and compression, and honeypot detection. 
+**Dyva** is a dynamic proxy that routes to open AI tech such as LLM servers, found on security search engines.¹
 
-These are all continually tested through reference installations of the current and historical versions.
+They are all continually tested through reference installations of the current and historical versions.
 
 Dyva is capable of text generation, embeddings, systemone (JEV) decision models, vision, tool calling, image generation and editing, video generation, TTS, and music generation in a unified interface with state of the art, real-time tunable router providing sub 1s latency. 
 
@@ -65,10 +68,10 @@ The details:
 * Specified as partial strings or globs such as `qwen*27b` or even `abliterated` for the times you want to slip into something more comfortable.
 * As fallbacks with a comma such as `gemma3,qwen3.6` (try the first, fall back to the second)
 * As a pool with a pipe such as `gemma3|qwen3.6` (match either, pooled into one candidate set and ranked by the usual reputation/priority — unlike the comma, neither goes first). `|` binds tighter than `,`, so `a|b,c` pools a and b, then falls back to c.
-* By size like `qwen >10gb`
-* By release date like `qwen>2026`.
+* By size like `qwen >10gb` (or the consistent block form `qwen;size>10gb`)
+* By release date like `qwen>2026` (or `qwen;date>2026`).
 
-They can be stacked so `qwen>2026>5gb` means the newer large qwens. [You can also slice by many other fields](https://github.com/kristopolous/dyva/tree/main/dyva#model-names-are-routing-patterns).
+They can be stacked so `qwen>2026>5gb` means the newer large qwens — the same as `qwen;date>2026;size>5gb`. [You can also slice by many other fields](https://github.com/kristopolous/dyva/tree/main/dyva#model-names-are-routing-patterns).
 
 ## Finding new hosts
 You can multi-source host lists or bring your own. There's a separate survey tool called [graflex](graflex).
@@ -100,3 +103,5 @@ You can also sweep and mark based on model queries to quarantine them but it's a
 You can also disable all the public surveys in the dash and just use your own list of hosts if you want this to be an enterprise SAAS product. Go put on a tie I guess...
 
 <img alt="dyva-ender" src="https://github.com/user-attachments/assets/2c3c10fa-76f2-4f68-9c3d-2c3c855ef461" />
+
+[ 1 ] [Ollama](https://ollama.com/), [vLLM](https://github.com/vllm-project/vllm), [LM Studio](https://lmstudio.ai/), [LocalAI](https://localai.io/), [SGLang](https://github.com/sgl-project/sglang), [KTransformers](https://github.com/kvcache-ai/ktransformers), [Axon](https://github.com/HaseebKhalid1507/axon), [ExLlamaV3](https://github.com/turboderp-org/exllamav3), [oMLX](https://github.com/jundot/omlx), [MLX](https://github.com/ml-explore/mlx), [llama.cpp](https://github.com/ggml-org/llama.cpp), [ds4 (DwarfStar)](https://github.com/antirez/ds4), [Colibrì](https://github.com/JustVugg/colibri), [Strata](https://github.com/Niko1221/Strata), [Fooocus](https://github.com/lllyasviel/Fooocus), [ComfyUI](https://comfy.org), [A1111 (stable-diffusion-webui)](https://github.com/AUTOMATIC1111/stable-diffusion-webui), [FishAudio](https://github.com/fishaudio), [Chatterbox](https://github.com/resemble-ai/chatterbox), and [Gradio](https://gradio.app/) hosts from [Shodan](https://www.shodan.io/), [ZoomEye](https://www.zoomeye.org/), [Censys](https://search.censys.io/), [Hunter.how](https://hunter.how/) and [FOFA](https://fofa.info/) with graceful failover, context-window scaling and compression, and honeypot detection. 

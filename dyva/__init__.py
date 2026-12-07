@@ -5643,7 +5643,12 @@ def _price_of(name):
 
 
 _SIZE_MULT = {"k": 1e3, "m": 1e6, "g": 1e9, "t": 1e12}
-_SIZE_RE = re.compile(r"([<>]=?)\s*([\d.]+)\s*([kmgt])b?\b", re.I)
+# The predicate is writable two ways that parse identically: the name-fused shorthand
+# (">10gb") and the consistent ;-block key form ("size>10gb"), the `size` keyword being
+# optional and consumed. Operators are the full ;-grammar set (< <= > >= =); `=` is
+# allowed for symmetry though an exact byte/day match is near-useless — let it be literal.
+_SIZE_OP = r"(<=|>=|<|>|=)"
+_SIZE_RE = re.compile(r"(?:\bsize\s*)?" + _SIZE_OP + r"\s*([\d.]+)\s*([kmgt])b?\b", re.I)
 
 
 def _split_size_filter(sub):
@@ -5661,7 +5666,8 @@ def _split_size_filter(sub):
     except (ValueError, KeyError):
         return sub, None
     name = (s[:m.start()] + s[m.end():]).strip()
-    cmp = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}[op]
+    cmp = {"<": operator.lt, "<=": operator.le, ">": operator.gt,
+           ">=": operator.ge, "=": operator.eq}[op]
     return name, (cmp, thresh)
 
 
@@ -5705,7 +5711,7 @@ _rel_date_memo = {}
 # Year alone is a valid threshold (">2026"); month and day are optional. Bare 4
 # digits after a </> can't be a size (those need a unit), so no ambiguity. A
 # trailing "-" (mid-typing the month) is consumed so it doesn't leak into the name.
-_DATE_RE = re.compile(r"([<>]=?)\s*(\d{4}(?:-\d{2}(?:-\d{2})?)?)-?")
+_DATE_RE = re.compile(r"(?:\bdate\s*)?" + _SIZE_OP + r"\s*(\d{4}(?:-\d{2}(?:-\d{2})?)?)-?")
 
 
 def _expand_date(d):
@@ -5772,7 +5778,8 @@ def _split_date_filter(sub):
         return sub, None
     op, date = m.group(1), _expand_date(m.group(2))
     name = (s[:m.start()] + s[m.end():]).strip()
-    cmp = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}[op]
+    cmp = {"<": operator.lt, "<=": operator.le, ">": operator.gt,
+           ">=": operator.ge, "=": operator.eq}[op]
     return name, (cmp, date)
 
 
@@ -12700,6 +12707,12 @@ async def handle_dashboard_models(request):
 # NULLs drop out on their own (SQL comparison semantics) — a filter only reduces
 # matches. Ops: = > < >= <= (2-char ops checked first). No negation yet.
 _HS_OPS = ("<=", ">=", "<", ">", "=")
+# MODEL-attribute keys in the ;-block grammar: they look like host facets ('size>10gb',
+# 'date>2026-02') but filter a host's MODEL LIST, not host_status, so they must never
+# reach the SQL WHERE. _split_host_facets leaves them in the model token for the size/
+# date splits — and reserving them here means a future host_status `size`/`date` column
+# can't shadow the model-attribute meaning.
+_MODEL_FACET_KEYS = frozenset({"size", "date"})
 _hs_columns_cache = None
 
 
@@ -12777,7 +12790,11 @@ def _split_host_facets(sub):
             if op in s:
                 key = s.split(op, 1)[0].strip().lower()
                 break
-        if key and key in cols:
+        if key and key in _MODEL_FACET_KEYS:
+            # Model-attribute predicate (size/date): keep it in the model token for the
+            # size/date splits — NOT a host facet, and no "not a column" warning.
+            model_parts.append(s)
+        elif key and key in cols:
             facets.append(s)
         else:
             if key is not None:

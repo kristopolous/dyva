@@ -148,6 +148,54 @@ def test_expand_date_rule():
     assert dyva._expand_date("2026-02-15") == "2026-02-15"
 
 
+# ---- keyed block forms (;size>Ngb / ;date>YYYY-MM) --------------------------
+# The ;-delimited `key op value` facet grammar (host_status columns) gains the two
+# MODEL-attribute keys `size` and `date`, so the predicate that was only writable as
+# the name-fused shorthand (">10gb", ">2026-02") can also be written in the consistent
+# block form ("size>10gb", "date>2026-02"). Both parse to the SAME predicate; the
+# shorthand above is unchanged. `=` is accepted (operator.eq) but not useful and not
+# pinned here — only that it doesn't raise (test_keyed_eq_does_not_raise).
+
+def test_keyed_size_parses_like_the_shorthand():
+    # "size>10gb" == ">10gb"; the key is consumed, not left as name litter.
+    assert ss("size>10gb") == ("", (operator.gt, 10e9))
+    name, pred = ss("qwen size>10gb")
+    assert name == "qwen"
+    assert pred == (operator.gt, 10e9)
+
+
+def test_keyed_date_parses_like_the_shorthand():
+    assert sd("date>2026-02") == ("", (operator.gt, "2026-02-01"))
+    name, pred = sd("qwen date>2026")
+    assert name == "qwen"
+    assert pred == (operator.gt, "2026-01-01")
+
+
+def test_keyed_date_and_size_compose_order_free():
+    # The block form composes exactly like the shorthand: date split peels its own
+    # clause and leaves the size clause for the size split (facets join with spaces).
+    name, pred = sd("qwen date>2026-02 size>5gb")
+    assert pred[1] == "2026-02-01"
+    name2, size = ss(name)
+    assert name2 == "qwen" and size == (operator.gt, 5e9)
+
+
+def test_size_and_date_are_reserved_model_facet_keys_not_host_facets():
+    # _split_host_facets must NOT route `size`/`date` into the host_status WHERE
+    # (they're model-attribute keys); they stay in the model token for the size/date
+    # splits, while a real host column like `tps` becomes a host facet.
+    model, facets = dyva._split_host_facets("qwen;size>10gb;date>2026-02;tps>40")
+    assert "size>10gb" in model and "date>2026-02" in model
+    assert facets == "tps>40"
+
+
+def test_keyed_eq_does_not_raise():
+    # `size=8gb` / `date=2026` are near-useless but must parse rather than error —
+    # let the computer be a computer. We pin only that they return a predicate.
+    assert ss("size=8gb")[1] is not None
+    assert sd("date=2026")[1] is not None
+
+
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-v"]))
