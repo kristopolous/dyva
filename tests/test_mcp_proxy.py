@@ -105,10 +105,9 @@ def test_parse_rejects_non_json():
         pass
 
 
-# ---- handle_mcp_rpc : the forwarding handler --------------------------------
+# ---- _mcp_fetch : the server-side JSON-RPC round-trip -----------------------
 import asyncio                                                        # noqa: E402
 import json as _json                                                 # noqa: E402
-from aiohttp.test_utils import make_mocked_request                   # noqa: E402
 
 
 class _FakeResp:
@@ -137,51 +136,41 @@ class _FakeSession:
         return self._resp
 
 
-def _mcp_request(body, resp):
-    r = make_mocked_request("POST", "/v1/mcp/rpc")
+def test_fetch_returns_result_and_session(monkeypatch):
+    _ok_host(monkeypatch)
     cap = {}
-    r.app["session"] = _FakeSession(resp, cap)
-    r._cap = cap
+    sess = _FakeSession(_FakeResp('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"get_events"}]}}',
+                                  {"Content-Type": "application/json", "Mcp-Session-Id": "sess-xyz"}), cap)
+    result, session_id = asyncio.run(dyva._mcp_fetch(
+        sess, "https://mcp.example.com/",
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_events"}},
+        {"Authorization": "Bearer tok"}))
+    assert result["tools"][0]["name"] == "get_events"    # unwrapped from the JSON-RPC envelope
+    assert session_id == "sess-xyz"
+    # the request body and the caller's auth header were forwarded to the server
+    assert cap["headers"]["Authorization"] == "Bearer tok"
+    assert _json.loads(cap["data"])["method"] == "tools/call"
 
-    async def _json_body():
-        return body
-    r.json = _json_body
-    return r
 
-
-def test_handler_forwards_and_returns_result(monkeypatch):
+def test_fetch_raises_on_jsonrpc_error(monkeypatch):
     _ok_host(monkeypatch)
-    resp = _FakeResp('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"get_events"}]}}',
-                     {"Content-Type": "application/json", "Mcp-Session-Id": "sess-xyz"})
-    req = _mcp_request({"url": "https://mcp.example.com/",
-                        "rpc": {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                "params": {"name": "get_events", "arguments": {}}},
-                        "headers": {"Authorization": "Bearer tok"}}, resp)
-    out = asyncio.run(dyva.handle_mcp_rpc(req))
-    assert out.status == 200
-    payload = _json.loads(out.text)
-    assert payload["result"]["tools"][0]["name"] == "get_events"
-    # the Streamable-HTTP session id is surfaced for the client to echo back
-    assert payload["_mcp_session"] == "sess-xyz"
-    # the caller's token and the request body were forwarded to the MCP server
-    assert req._cap["headers"]["Authorization"] == "Bearer tok"
-    assert _json.loads(req._cap["data"])["method"] == "tools/call"
+    sess = _FakeSession(_FakeResp('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such tool"}}',
+                                  {"Content-Type": "application/json"}), {})
+    try:
+        asyncio.run(dyva._mcp_fetch(sess, "https://mcp.example.com/", {"method": "tools/call"}))
+        assert False, "expected ComfyError"
+    except CE as e:
+        assert "no such tool" in str(e)
 
 
-def test_handler_blocks_ssrf_with_400(monkeypatch):
+def test_fetch_ssrf_guard_raises(monkeypatch):
     monkeypatch.setattr(dyva, "_unfurl_public_host", lambda h: False)
-    resp = _FakeResp("{}", {"Content-Type": "application/json"})
-    req = _mcp_request({"url": "http://169.254.169.254/", "rpc": {"method": "tools/list"}}, resp)
-    out = asyncio.run(dyva.handle_mcp_rpc(req))
-    assert out.status == 400
-
-
-def test_handler_bad_body_is_400(monkeypatch):
-    _ok_host(monkeypatch)
-    resp = _FakeResp("{}", {"Content-Type": "application/json"})
-    req = _mcp_request({"rpc": {"method": "tools/list"}}, resp)   # no url
-    out = asyncio.run(dyva.handle_mcp_rpc(req))
-    assert out.status == 400
+    sess = _FakeSession(_FakeResp("{}", {"Content-Type": "application/json"}), {})
+    try:
+        asyncio.run(dyva._mcp_fetch(sess, "http://169.254.169.254/", {"method": "tools/list"}))
+        assert False, "expected ComfyError"
+    except CE:
+        pass
 
 
 if __name__ == "__main__":
