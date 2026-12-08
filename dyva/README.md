@@ -438,7 +438,11 @@ option, see [`docs/syntax-query.md`](../docs/syntax-query.md); the full prose fo
   Facets and the model name are **order-free** and compose with everything above:
   `qwen;tps>40`, `;tps>40;qwen`, and `tps>40;qwen` all mean the same thing, and
   `qwen >5gb ;tps>40 ;state=good` layers a size filter, a throughput floor and a
-  standing requirement on a qwen search. Each facet is one indexed `host_status`
+  standing requirement on a qwen search. Inside a `|` pool a facet (and a size/date
+  predicate) binds to the **one alternative it's written on**, not the whole pool —
+  `qwen4|qwen3*flash;tps>40` throttle-filters only the flash side — so the full
+  operator precedence, loosest to tightest, is `,` then `|` then `;` then the
+  size/date operators then globs. Each facet is one indexed `host_status`
   lookup; a query with no `;` never touches the DB. A reputation that's thin or
   cold simply returns little — the predicate is only as good as the data behind
   it, which is why it wants a mature database to shine. Two keys are reserved: a

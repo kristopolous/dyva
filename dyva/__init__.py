@@ -6173,43 +6173,16 @@ def _find_servers_impl(sub, caps=None):
     # The caps belong to req_caps (passed in as `caps`), not the NAME we match on, so strip the
     # directive here so routing never tries to match it. (See _strip_caps_directive / caps_for.)
     sub, _ = _strip_caps_directive(sub)
-    # A size predicate (">3gb") is a query modifier, not part of the model name.
-    # Strip it, match on the name as usual, then keep only candidates whose
-    # recorded size satisfies it — models with an UNKNOWN size are kept (the
-    # filter only drops ones known to fail, so a backend that reports no size
-    # isn't silently excluded).
-    # A release-date (">2026-02") predicate works the same way — strip it too.
-    # Unlike size, a date filter EXCLUDES unknown-date models: a temporal "after
-    # 2026-02" can't include a model we can't date (and most undated ones are just
-    # older models that didn't match the leaderboard). Date before size so
-    # 'qwen>2026-02>5gb' splits cleanly.
-    # New-style ;key op value facets (host_status columns) are peeled off FIRST and left
-    # to a cheap host-set reduction at the end — the existing model-name grammar below is
-    # untouched, and with no facets the DB is never consulted (the hybrid stays cheap).
-    sub, facets = _split_host_facets(sub)
-    sub, date_pred = _split_date_filter(sub)
-    sub, size_pred = _split_size_filter(sub)
-    result = _find_servers_raw(sub, caps)
-    if size_pred or date_pred:
-        out = []
-        for prio, host, ms in result:
-            ms2 = ms
-            if size_pred:
-                cmp, thresh = size_pred
-                ms2 = [m for m in ms2 if (_model_size(m) is None) or cmp(_model_size(m), thresh)]
-            if date_pred:
-                dcmp, dthresh = date_pred
-                ms2 = [m for m in ms2
-                       if _model_release_date(m) is not None
-                       and dcmp(_expand_date(_model_release_date(m)), dthresh)]
-            if ms2:
-                out.append((prio, host, ms2))
-        result = out
-    if facets:
-        hosts = _facet_host_set(facets)
-        if hosts is not None:
-            result = [t for t in result if t[1] in hosts]   # cheap set reduction
-    return result
+    # Operator precedence, OUTERMOST -> innermost: ',' (ordered fallback chain), then '|'
+    # (pooled union), then ';' (host-status facet), then the size/date operators, then globs.
+    # ',' and '|' are split in _find_servers_raw; the per-part MODIFIERS (';' facet, then date,
+    # then size) are peeled and applied at the single-pipe-part base case there. So a modifier
+    # binds to the ONE pipe-part it's written on — 'qwen4|qwen3*flash;tps>100' filters only the
+    # flash part, 'a>5gb|b' sizes only a — not the whole pool and not the whole comma segment.
+    # (These used to be peeled HERE from the whole query, which bound them too loosely AND, worse,
+    # let a facet segment swallow the model names of the comma segments after it — the tail of
+    # '...;tps>100,qwen3*8*27,...' vanished into the facet clause.)
+    return _find_servers_raw(sub, caps)
 
 
 def find_servers_fallback(sub, caps=None):
@@ -6261,6 +6234,35 @@ def _split_fallback(q):
     return parts or [(q or "").strip()]
 
 
+def _apply_part_modifiers(result, size_pred, date_pred, facets):
+    """Apply one pipe-part's peeled modifiers to the hosts it matched. Size: drop models
+    failing the threshold, but KEEP unknown-size models (the filter only excludes known
+    fails, so a backend that reports no size isn't silently lost). Date: drop models failing
+    it AND drop unknown-date models (a positive 'after 2026-02' can't include what we can't
+    date). Facet: reduce to hosts whose host_status satisfies the ';' clause (one cheap
+    indexed lookup). Each of the three may be None (a no-op)."""
+    if size_pred or date_pred:
+        out = []
+        for prio, host, ms in result:
+            ms2 = ms
+            if size_pred:
+                cmp, thresh = size_pred
+                ms2 = [m for m in ms2 if (_model_size(m) is None) or cmp(_model_size(m), thresh)]
+            if date_pred:
+                dcmp, dthresh = date_pred
+                ms2 = [m for m in ms2
+                       if _model_release_date(m) is not None
+                       and dcmp(_expand_date(_model_release_date(m)), dthresh)]
+            if ms2:
+                out.append((prio, host, ms2))
+        result = out
+    if facets:
+        hosts = _facet_host_set(facets)
+        if hosts is not None:
+            result = [t for t in result if t[1] in hosts]   # cheap set reduction
+    return result
+
+
 def _find_servers_raw(sub, caps=None):
     chain = _split_fallback(sub)
     if len(chain) > 1:
@@ -6295,6 +6297,14 @@ def _find_servers_raw(sub, caps=None):
             out = [(pooled[h][0], h, pooled[h][1]) for h in order]
             out.sort(key=lambda t: t[0])             # priority order; race re-sorts anyway
             return out
+
+    # Base case: ONE pipe-part ( ',' and '|' already split above ). Peel THIS part's own
+    # modifiers — ';' facet first, then date, then size (date before size so
+    # 'q>2026-02>5gb' splits cleanly) — match the bare name below, then apply them to this
+    # part's candidates at the return. This is where ';' gets its tighter-than-'|' binding.
+    sub, _part_facets = _split_host_facets(sub)
+    sub, _part_date = _split_date_filter(sub)
+    sub, _part_size = _split_size_filter(sub)
 
     sub = canon_pattern(sub)
     knowns = load_knowns() if caps else {}
@@ -6507,7 +6517,8 @@ def _find_servers_raw(sub, caps=None):
     # unknown, then flagged-incapable), and a real incapability still surfaces at runtime (400 →
     # mark_no_tools → excluded) rather than being pre-judged from a guess.
     matched.sort(key=lambda x: (x[1], x[0], x[2]))
-    return [(p, h, m) for ck, p, c, h, m in matched]
+    result = [(p, h, m) for ck, p, c, h, m in matched]
+    return _apply_part_modifiers(result, _part_size, _part_date, _part_facets)
 
 
 def all_models():

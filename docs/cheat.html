@@ -140,6 +140,7 @@ footer code{font-family:var(--mono);color:var(--code)}
         <tr><td class="k"><code>a,b</code></td><td class="v">Try <code>a</code>; only once it&rsquo;s <b style="color:var(--ink)">exhausted</b> does <code>b</code> get a turn. Spaces optional. <span class="eg"><code>gemma3,qwen</code></span></td></tr>
         <tr><td class="k"><code>a|b</code></td><td class="v"><b style="color:var(--ink)">Pool</b> &mdash; match <code>a</code> <em>or</em> <code>b</code> into one candidate set, assessed together by the usual reputation / priority. No &ldquo;first&rdquo;. <span class="eg"><code>gemma3|qwen</code></span></td></tr>
         <tr><td class="k"><code>a|b,c</code></td><td class="v"><code>|</code> binds <b style="color:var(--ink)">tighter</b> than <code>,</code>: pool <code>a</code>&nbsp;&amp;&nbsp;<code>b</code>, then fall back to <code>c</code>.</td></tr>
+        <tr><td class="k"><code>a|b;f</code></td><td class="v">A <code>;</code>facet (or size/date) binds <b style="color:var(--ink)">tighter</b> than <code>|</code> &mdash; it filters only <code>b</code>, not the whole pool. Full precedence: <code>,</code>&nbsp;&gt;&nbsp;<code>|</code>&nbsp;&gt;&nbsp;<code>;</code>&nbsp;&gt;&nbsp;ops&nbsp;&gt;&nbsp;globs.</td></tr>
         <tr><td class="k"><code>&hellip;,*</code></td><td class="v">End a chain with <code>*</code> to guarantee a hit. <span class="eg"><code>!experimental,*</code></span></td></tr>
       </table>
       <div class="note"><b><code style="font-family:var(--mono)">,</code> sequences, <code style="font-family:var(--mono)">|</code> pools.</b> A comma exhausts one target before trying the next; a pipe throws both sets of matches together and lets reputation sort them. Both are shell&#8209;safe and never appear in a model name.</div>
@@ -241,17 +242,15 @@ footer code{font-family:var(--mono);color:var(--code)}
       <div class="compose">
         <div>
           <h3>Grammar</h3>
-          <pre class="gram"><code><b>query</b>       = segment ("," segment)*      <span style="opacity:.7">; "," ordered fallback</span>
-<b>segment</b>     = pool (";" facet)*           <span style="opacity:.7">; facets order-free</span>
-<b>pool</b>        = term ("|" term)*            <span style="opacity:.7">; "|" union &rarr; reputation</span>
-<b>term</b>        = [ capability "/" ] name? predicate*
-<b>name</b>        = text with * ? globs, opt. trailing $
-<b>predicate</b>   = size | date
+          <pre class="gram"><code><b>query</b>       = segment ("," segment)*      <span style="opacity:.7">; "," ordered fallback   (loosest)</span>
+<b>segment</b>     = term ("|" term)*            <span style="opacity:.7">; "|" union &rarr; reputation</span>
+<b>term</b>        = [ capability "/" ] name? modifier*
+<b>modifier</b>    = size | date | ";" facet     <span style="opacity:.7">; order-free, bind to THIS term</span>
+<b>name</b>        = text with * ? globs, opt. trailing $   <span style="opacity:.7">; (tightest)</span>
 <b>size</b>        = ["size"] (&lt;|&gt;|&lt;=|&gt;=|=) number unit
 <b>date</b>        = ["date"] (&lt;|&gt;|&lt;=|&gt;=|=) year [-month [-day]]
 <b>facet</b>       = "caps=" cap ("," cap)*
-            | size | date                  <span style="opacity:.7">; block form, same predicate</span>
-            | key (&lt;|&gt;|&lt;=|&gt;=|=) value
+            | key (&lt;|&gt;|&lt;=|&gt;=|=) value      <span style="opacity:.7">; key = host_status col, or size/date</span>
             | live|dead|cloud|nocloud|service|provider</code></pre>
         </div>
         <div>
