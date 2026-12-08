@@ -17334,6 +17334,116 @@ async def handle_web_fetch(request):
     return web.json_response(out)
 
 
+# ---- MCP proxy (the chat borrowing an unauthenticated remote MCP server's tools) --------
+# Small, occasional chat helper — NOT a product surface. The browser holds the server list
+# and any user-pasted token (localStorage); dyva only RELAYS one JSON-RPC message and keeps
+# nothing. It exists because the browser can't reach most MCP servers directly (their CORS /
+# the dashboard CSP). SSRF-guarded to public hosts; a static token, if the user pasted one,
+# rides the request from the browser and is forwarded verbatim, never stored. No OAuth.
+MCP_RPC_TIMEOUT = 30
+MCP_RPC_MAX = 512 * 1024          # cap the relayed response body
+
+
+def _mcp_prepare(body):
+    """Validate a proxy request and SSRF-guard its target. Returns (url, rpc, headers) or
+    raises ComfyError. `headers` are the caller's own (e.g. a pasted `Authorization`) to
+    forward verbatim — dyva adds none of its own identity and keeps nothing."""
+    body = body if isinstance(body, dict) else {}
+    url = (body.get("url") or "").strip()
+    if not url:
+        raise ComfyError("'url' is required")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ComfyError("MCP url must be http(s)")
+    if not _unfurl_public_host(parsed.hostname):
+        raise ComfyError("MCP url must resolve to a public host")
+    rpc = body.get("rpc")
+    if not isinstance(rpc, dict) or not rpc.get("method"):
+        raise ComfyError("'rpc' must be a JSON-RPC object with a 'method'")
+    raw = body.get("headers")
+    hdrs = {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    return url, rpc, hdrs
+
+
+def _mcp_parse_response(ctype, text):
+    """Pull the JSON-RPC response object out of an MCP Streamable-HTTP reply — either a
+    plain application/json body or a text/event-stream whose reply arrives as a `data:`
+    event. Raises ComfyError when the body is neither."""
+    ctype = (ctype or "").lower()
+    text = text or ""
+    if "text/event-stream" in ctype or text.lstrip().startswith(("event:", "data:")):
+        data = "\n".join(ln[5:].lstrip() for ln in text.splitlines()
+                         if ln.startswith("data:")).strip()
+        if not data:
+            raise ComfyError("empty MCP event stream")
+        try:
+            return json.loads(data)
+        except Exception:
+            raise ComfyError("MCP event stream was not JSON")
+    try:
+        return json.loads(text)
+    except Exception:
+        raise ComfyError(f"MCP server returned non-JSON: {text[:120]}")
+
+
+async def handle_mcp_rpc(request):
+    """
+    MCP JSON-RPC proxy
+    ---
+    tags: [Web]
+    summary: POST /v1/mcp/rpc — relay one JSON-RPC message to a remote MCP server
+    description: |
+      A thin pass-through so the dashboard chat can reach an (unauthenticated) remote MCP
+      server despite the server's CORS / the dashboard CSP. Body: `{"url", "rpc", "headers"?}`.
+      dyva forwards `rpc` to `url` over Streamable HTTP, returns the JSON-RPC reply, and keeps
+      nothing — no server list, no tokens. The target must resolve to a public host.
+    responses:
+      '200':
+        description: The MCP server's JSON-RPC response
+      '400':
+        description: Missing or unusable url / rpc, or a non-public target
+      '502':
+        description: The MCP server was unreachable, too large, or spoke non-JSON
+    """
+    resp = await _check_local(request)
+    if resp:
+        return resp
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        url, rpc, hdrs = _mcp_prepare(body)
+    except ComfyError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json, text/event-stream",
+               "MCP-Protocol-Version": "2025-06-18"}
+    headers.update(hdrs)
+    try:
+        r = await request.app["session"].post(
+            url, data=json.dumps(rpc).encode("utf-8"), headers=headers,
+            allow_redirects=True, timeout=aiohttp.ClientTimeout(total=MCP_RPC_TIMEOUT))
+        raw = await r.content.read(MCP_RPC_MAX + 1)
+        ctype = r.headers.get("Content-Type")
+        # Streamable-HTTP servers mint a session on initialize and want it echoed on every
+        # later call. The browser can't read a cross-origin response header, so surface it
+        # here for the client to store and send back as Mcp-Session-Id.
+        session_id = r.headers.get("Mcp-Session-Id") or r.headers.get("mcp-session-id")
+        await r.release()
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        return web.json_response({"error": f"MCP server unreachable: {e}"}, status=502)
+    if len(raw) > MCP_RPC_MAX:
+        return web.json_response({"error": "MCP response too large"}, status=502)
+    try:
+        out = _mcp_parse_response(ctype, raw.decode("utf-8", "replace"))
+    except ComfyError as e:
+        return web.json_response({"error": str(e)}, status=502)
+    if session_id and isinstance(out, dict):
+        out["_mcp_session"] = session_id   # reserved envelope key; client echoes it back
+    return web.json_response(out)
+
+
 def _parse_keenable(data, n):
     """Map Keenable's JSON search response to our {title, url, snippet} shape. A result
     carries `snippet` (and a longer `description`); fall back to the description, then
@@ -25306,6 +25416,7 @@ def make_app():
     # Registered on the plain router (not swagger) so path params and the
     # sendBeacon POST body aren't subject to swagger request validation.
     app.router.add_post("/v1/web/fetch", handle_web_fetch)
+    app.router.add_post("/v1/mcp/rpc", handle_mcp_rpc)
     app.router.add_post("/v1/web/search", handle_web_search)
     app.router.add_get("/api/chats", handle_chats_get)
     app.router.add_get("/api/chats/{cid}", handle_chat_get)
