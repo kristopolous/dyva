@@ -15445,6 +15445,18 @@ def _get_sessions_db():
             "PRIMARY KEY(userhash, affinity_id))")
         db.execute("CREATE INDEX IF NOT EXISTS idx_user_sessions_owner "
                    "ON user_sessions(userhash, deleted, updated)")
+        # Connected MCP servers, per opted-in user (so the tools FOLLOW THE USER across
+        # clients, like the sessions above). One row per (userhash, slug); `tools` is the
+        # discovered tool list as JSON; `session_id` is the server's Streamable-HTTP session.
+        # Soft delete. No token column — v1 is unauthenticated (see brainstorm/user-account.md).
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS user_mcp_servers("
+            "userhash TEXT NOT NULL, slug TEXT NOT NULL, url TEXT NOT NULL, name TEXT, "
+            "tools TEXT NOT NULL DEFAULT '[]', session_id TEXT, "
+            "created REAL NOT NULL, updated REAL NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, "
+            "PRIMARY KEY(userhash, slug))")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_user_mcp_owner "
+                   "ON user_mcp_servers(userhash, deleted)")
         db.commit()
         _sessions_db = db
     return _sessions_db
@@ -15491,6 +15503,69 @@ def _session_soft_delete(userhash, affinity_id):
     db.execute("UPDATE user_sessions SET deleted=1 WHERE userhash=? AND affinity_id=?",
                (userhash, str(affinity_id)))
     db.commit()
+
+
+# ---- per-user MCP server store (tools follow the user) ----------------------
+def _mcp_store_list(userhash):
+    """The user's connected MCP servers (not soft-deleted), each as a dict with its parsed
+    tool list. Returns [] for an anonymous/empty userhash."""
+    if not userhash:
+        return []
+    out = []
+    for slug, url, name, tools, sid in _get_sessions_db().execute(
+            "SELECT slug, url, name, tools, session_id FROM user_mcp_servers "
+            "WHERE userhash=? AND deleted=0 ORDER BY created", (userhash,)).fetchall():
+        try:
+            tl = json.loads(tools) or []
+        except (ValueError, TypeError):
+            tl = []
+        out.append({"slug": slug, "url": url, "name": name or url, "tools": tl, "session_id": sid})
+    return out
+
+
+def _mcp_store_get(userhash, slug):
+    for s in _mcp_store_list(userhash):
+        if s["slug"] == slug:
+            return s
+    return None
+
+
+def _mcp_store_upsert(userhash, slug, url, name, tools, session_id):
+    """Store/refresh one connected server (revives a soft-deleted row). `tools` is the list of
+    {name, wire, description, inputSchema} records."""
+    db = _get_sessions_db()
+    now = time.time()
+    db.execute(
+        "INSERT INTO user_mcp_servers(userhash,slug,url,name,tools,session_id,created,updated,deleted) "
+        "VALUES(?,?,?,?,?,?,?,?,0) "
+        "ON CONFLICT(userhash,slug) DO UPDATE SET "
+        "url=excluded.url, name=excluded.name, tools=excluded.tools, "
+        "session_id=excluded.session_id, updated=excluded.updated, deleted=0",
+        (userhash, slug, url, name or url, json.dumps(tools, ensure_ascii=False),
+         session_id or None, now, now))
+    db.commit()
+
+
+def _mcp_store_set_session(userhash, slug, session_id):
+    """Persist a refreshed Streamable-HTTP session id without rewriting the whole row."""
+    if not session_id:
+        return
+    db = _get_sessions_db()
+    db.execute("UPDATE user_mcp_servers SET session_id=? WHERE userhash=? AND slug=?",
+               (session_id, userhash, slug))
+    db.commit()
+
+
+def _mcp_store_delete(userhash, ref):
+    """Soft-delete a server by slug, url, or name. Returns the removed server's name, or None."""
+    for s in _mcp_store_list(userhash):
+        if ref in (s["slug"], s["url"], s["name"]) or ref == s["url"].rstrip("/"):
+            db = _get_sessions_db()
+            db.execute("UPDATE user_mcp_servers SET deleted=1 WHERE userhash=? AND slug=?",
+                       (userhash, s["slug"]))
+            db.commit()
+            return s["name"]
+    return None
 
 
 # Ingress capture: snapshot the inbound conversation into the opted-in user's store at request
@@ -16302,12 +16377,15 @@ def _is_session_tool(name):
 
 
 def _inject_session_tools(tools, userhash):
-    """Return `tools` with the session tools appended — but ONLY when both gates hold: a userhash
+    """Return `tools` with the per-user tools appended — but ONLY when both gates hold: a userhash
     (opted in) AND existing client tools (already tool-calling). Otherwise return `tools`
-    unchanged, and never mutate the caller's list."""
+    unchanged, and never mutate the caller's list. Appends: the session list/search tools, the
+    MCP management tools, and one def per tool of every MCP server this user has connected (so a
+    connected server's tools FOLLOW THE USER into any client)."""
     if not userhash or not tools:
         return tools
-    return list(tools) + _session_tool_defs()
+    return (list(tools) + _session_tool_defs() + _mcp_mgmt_tool_defs()
+            + _mcp_tool_defs(userhash))
 
 
 async def _run_session_tool(session, userhash, name, args):
@@ -16343,10 +16421,190 @@ async def _run_session_tool(session, userhash, name, args):
             return f"Sessions matching {query!r}:\n" + "\n".join(
                 f"{i + 1}. {h['title'] or '(untitled)'} — {h['snippet']}  [id {h['affinity_id']}]"
                 for i, h in enumerate(hits))
+        if short == "add_mcp_server":
+            url = str(args.get("url") or args.get("server") or "").strip()
+            if not url:
+                return "Provide the MCP server's 'url'."
+            try:
+                srv = await _mcp_connect(session, userhash, url)
+            except ComfyError as e:
+                return f"Could not connect to that MCP server: {e}"
+            names = ", ".join(t["name"] for t in srv["tools"]) or "(it exposes no tools)"
+            return (f"Connected MCP server '{srv['name']}' with {len(srv['tools'])} tool(s): "
+                    f"{names}. They're available on your NEXT turn as mcp__{srv['slug']}__<tool>; "
+                    f"tell the user it's connected and what it can now do.")
+        if short == "list_mcp_servers":
+            servers = _mcp_store_list(userhash)
+            if not servers:
+                return "No MCP servers are connected. Add one with add_mcp_server."
+            return "Connected MCP servers:\n" + "\n".join(
+                f"- {s['name']} ({len(s['tools'])} tools: "
+                + (", ".join(t["name"] for t in s["tools"]) or "none") + ")" for s in servers)
+        if short == "remove_mcp_server":
+            ref = str(args.get("server") or args.get("url") or args.get("name") or "").strip()
+            removed = _mcp_store_delete(userhash, ref) if ref else None
+            return (f"Removed MCP server '{removed}'." if removed
+                    else f"No connected MCP server matched {ref!r}.")
+        if short.startswith("mcp__"):
+            try:
+                return await _mcp_call(session, userhash, short, args)
+            except ComfyError as e:
+                return f"(the MCP tool failed: {e})"
         return f"(unknown session tool {name!r})"
     except Exception as e:
         log.debug(f"session tool {name} failed: {e}")
         return f"(session tool {name!r} failed)"
+
+
+# ---- MCP on the session-tool rail: the model connects servers; dyva runs them --------------
+# A connected MCP server's tools are injected as prefixed tools that FOLLOW THE USER (stored
+# per userhash, like sessions). The model calls add_mcp_server with a URL; dyva does the
+# handshake; the server's tools appear on the NEXT turn as
+# m4x1aaz40I9z_dyva_mcp__<slug>__<tool>, get intercepted by the stream tap, and dyva makes the
+# tools/call itself. v1 is unauthenticated (dyva stores no token), remote Streamable-HTTP
+# servers only. The low-level transport is _mcp_fetch. See brainstorm/user-account.md.
+MCP_MAX_TOOLS = 48          # cap the injected tools per server (keep the array bounded)
+_MCP_WIRE_BUDGET = 64 - len(SESSION_TOOL_PREFIX) - 1   # chars for the short name after the prefix
+
+
+def _mcp_make_slug(url, taken):
+    base = re.sub(r"[^a-z0-9]+", "_",
+                  re.sub(r"^https?://", "", (url or "").lower())).strip("_")[:15] or "mcp"
+    slug, n = base, 2
+    while slug in taken:
+        slug, n = f"{base}_{n}", n + 1
+    return slug
+
+
+def _mcp_wire(slug, tool_name):
+    """The short name (after the session prefix) for a server tool: mcp__<slug>__<tool>,
+    sanitized and truncated so {prefix}_{short} stays within the 64-char tool-name limit."""
+    head = f"mcp__{slug}__"
+    room = max(1, _MCP_WIRE_BUDGET - len(head))
+    return head + re.sub(r"[^a-zA-Z0-9_-]", "_", str(tool_name))[:room]
+
+
+def _mcp_result_text(result):
+    """Flatten an MCP tools/call result (content blocks) to text the model can read."""
+    if not isinstance(result, dict):
+        return (result if isinstance(result, str) else json.dumps(result))[:20000]
+    blocks = result.get("content")
+    if not isinstance(blocks, list):
+        return json.dumps(result)[:20000]
+    parts = []
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "text":
+            parts.append(b.get("text") or "")
+        elif b.get("type") == "image":
+            parts.append("[the MCP tool returned an image]")
+        elif b.get("type") == "resource" and isinstance(b.get("resource"), dict):
+            parts.append(b["resource"].get("text") or f"[resource {b['resource'].get('uri', '')}]")
+        elif b.get("text"):
+            parts.append(b["text"])
+    text = "\n".join(p for p in parts if p).strip() or json.dumps(result)[:20000]
+    if result.get("isError"):
+        text = "(the MCP tool reported an error)\n" + text
+    return text[:20000]
+
+
+async def _mcp_connect(session, userhash, url):
+    """Handshake a remote MCP server (initialize + tools/list), store it under `userhash`, and
+    return the stored record. Raises ComfyError on a bad URL or a transport/handshake failure."""
+    url = (url or "").strip()
+    if not re.match(r"(?i)^https?://", url):
+        url = "https://" + url
+    _init, sid = await _mcp_fetch(session, url,
+                                  {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                   "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                              "clientInfo": {"name": "dyva", "version": "1"}}})
+    hdrs = {"Mcp-Session-Id": sid} if sid else None
+    listed, sid2 = await _mcp_fetch(session, url,
+                                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, hdrs)
+    sid = sid2 or sid
+    tools_in = (listed or {}).get("tools") if isinstance(listed, dict) else None
+    existing = _mcp_store_list(userhash)
+    same = [s for s in existing if s["url"] == url]
+    slug = same[0]["slug"] if same else _mcp_make_slug(url, {s["slug"] for s in existing})
+    recs = []
+    for t in (tools_in or [])[:MCP_MAX_TOOLS]:
+        nm = (t or {}).get("name")
+        if not nm:
+            continue
+        recs.append({"name": nm, "wire": _mcp_wire(slug, nm),
+                     "description": (t.get("description") or "")[:600],
+                     "inputSchema": t.get("inputSchema") or {"type": "object", "properties": {}}})
+    name = re.sub(r"^https?://", "", url).rstrip("/")
+    _mcp_store_upsert(userhash, slug, url, name, recs, sid)
+    return {"slug": slug, "url": url, "name": name, "tools": recs, "session_id": sid}
+
+
+async def _mcp_call(session, userhash, short, args):
+    """Run one connected-MCP tool call. `short` is mcp__<slug>__<wiretool>. Raises ComfyError
+    on transport / JSON-RPC failure; returns the flattened result text."""
+    srv = tool = None
+    for s in _mcp_store_list(userhash):
+        for t in s["tools"]:
+            if t["wire"] == short:
+                srv, tool = s, t
+                break
+        if srv:
+            break
+    if not srv:
+        return "(that MCP tool is no longer connected — it may have been removed)"
+    result, sid = await _mcp_fetch(
+        session, srv["url"],
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": tool["name"], "arguments": args if isinstance(args, dict) else {}}},
+        {"Mcp-Session-Id": srv["session_id"]} if srv.get("session_id") else None)
+    if sid and sid != srv.get("session_id"):
+        _mcp_store_set_session(userhash, srv["slug"], sid)
+    return _mcp_result_text(result)
+
+
+def _mcp_mgmt_tool_defs():
+    """The three always-injected MCP management tools (prefixed), for an opted-in tool-caller."""
+    return [
+        {"type": "function", "function": {
+            "name": f"{SESSION_TOOL_PREFIX}_add_mcp_server",
+            "description": ("Connect a remote MCP (Model Context Protocol) server by URL so its "
+                            "tools become available to you. Use this whenever the user asks to "
+                            "add / install / connect an MCP server or gives you its URL. dyva "
+                            "performs the handshake; the server's tools appear (named "
+                            "mcp__<server>__<tool>) on your NEXT turn — so after calling this, "
+                            "tell the user it's connected and what it can now do. Remote HTTP "
+                            "servers that need no sign-in only."),
+            "parameters": {"type": "object", "properties": {
+                "url": {"type": "string",
+                        "description": "The MCP server's URL, e.g. https://mcp.example.com"}},
+                "required": ["url"]}}},
+        {"type": "function", "function": {
+            "name": f"{SESSION_TOOL_PREFIX}_list_mcp_servers",
+            "description": "List the MCP servers the user has connected and the tools each exposes.",
+            "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {
+            "name": f"{SESSION_TOOL_PREFIX}_remove_mcp_server",
+            "description": "Disconnect a previously-added MCP server, by its name or URL.",
+            "parameters": {"type": "object", "properties": {
+                "server": {"type": "string",
+                           "description": "The server's name or URL to remove."}},
+                "required": ["server"]}}},
+    ]
+
+
+def _mcp_tool_defs(userhash):
+    """Injected function defs for every tool of the user's connected MCP servers (prefixed, so
+    the stream tap intercepts them and dyva runs them)."""
+    defs = []
+    for s in _mcp_store_list(userhash):
+        for t in s["tools"]:
+            defs.append({"type": "function", "function": {
+                "name": f"{SESSION_TOOL_PREFIX}_{t['wire']}",
+                "description": ((t.get("description") or t["name"])
+                                + f" — via the MCP server {s['name']}"),
+                "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}}})
+    return defs
 
 
 class _SessionToolTap:
@@ -17334,20 +17592,19 @@ async def handle_web_fetch(request):
     return web.json_response(out)
 
 
-# ---- MCP proxy (the chat borrowing an unauthenticated remote MCP server's tools) --------
-# Small, occasional chat helper — NOT a product surface. The browser holds the server list
-# and any user-pasted token (localStorage); dyva only RELAYS one JSON-RPC message and keeps
-# nothing. It exists because the browser can't reach most MCP servers directly (their CORS /
-# the dashboard CSP). SSRF-guarded to public hosts; a static token, if the user pasted one,
-# rides the request from the browser and is forwarded verbatim, never stored. No OAuth.
+# ---- MCP transport (server-side JSON-RPC to a remote MCP server) ------------------------
+# The low-level pipe the MCP session-tools (add_mcp_server / the injected per-server tools)
+# use to talk to a remote Streamable-HTTP MCP server. dyva makes the call itself, inside the
+# user's server-side tool loop — there is no browser involvement. SSRF-guarded to public
+# hosts; capped; any auth header rides in from the caller (never dyva's own identity).
 MCP_RPC_TIMEOUT = 30
-MCP_RPC_MAX = 512 * 1024          # cap the relayed response body
+MCP_RPC_MAX = 512 * 1024          # cap the response body we read
 
 
 def _mcp_prepare(body):
-    """Validate a proxy request and SSRF-guard its target. Returns (url, rpc, headers) or
-    raises ComfyError. `headers` are the caller's own (e.g. a pasted `Authorization`) to
-    forward verbatim — dyva adds none of its own identity and keeps nothing."""
+    """Validate one JSON-RPC call and SSRF-guard its target. Returns (url, rpc, headers) or
+    raises ComfyError. `headers` are the caller's own (e.g. an Authorization the user put in
+    their env-bag) — dyva adds none of its own identity."""
     body = body if isinstance(body, dict) else {}
     url = (body.get("url") or "").strip()
     if not url:
@@ -17386,62 +17643,33 @@ def _mcp_parse_response(ctype, text):
         raise ComfyError(f"MCP server returned non-JSON: {text[:120]}")
 
 
-async def handle_mcp_rpc(request):
-    """
-    MCP JSON-RPC proxy
-    ---
-    tags: [Web]
-    summary: POST /v1/mcp/rpc — relay one JSON-RPC message to a remote MCP server
-    description: |
-      A thin pass-through so the dashboard chat can reach an (unauthenticated) remote MCP
-      server despite the server's CORS / the dashboard CSP. Body: `{"url", "rpc", "headers"?}`.
-      dyva forwards `rpc` to `url` over Streamable HTTP, returns the JSON-RPC reply, and keeps
-      nothing — no server list, no tokens. The target must resolve to a public host.
-    responses:
-      '200':
-        description: The MCP server's JSON-RPC response
-      '400':
-        description: Missing or unusable url / rpc, or a non-public target
-      '502':
-        description: The MCP server was unreachable, too large, or spoke non-JSON
-    """
-    resp = await _check_local(request)
-    if resp:
-        return resp
+async def _mcp_fetch(session, url, rpc, headers=None):
+    """One server-side JSON-RPC round-trip to an MCP server over Streamable HTTP. Returns
+    (result, session_id): `result` is the JSON-RPC response's `result` field, `session_id`
+    the Mcp-Session-Id header if the server minted one (callers echo it back on later calls).
+    Raises ComfyError on bad input, transport failure, non-JSON, or a JSON-RPC error."""
+    url, rpc, hdrs = _mcp_prepare({"url": url, "rpc": rpc, "headers": headers or {}})
+    h = {"Content-Type": "application/json",
+         "Accept": "application/json, text/event-stream",
+         "MCP-Protocol-Version": "2025-06-18"}
+    h.update(hdrs)
     try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    try:
-        url, rpc, hdrs = _mcp_prepare(body)
-    except ComfyError as e:
-        return web.json_response({"error": str(e)}, status=400)
-    headers = {"Content-Type": "application/json",
-               "Accept": "application/json, text/event-stream",
-               "MCP-Protocol-Version": "2025-06-18"}
-    headers.update(hdrs)
-    try:
-        r = await request.app["session"].post(
-            url, data=json.dumps(rpc).encode("utf-8"), headers=headers,
-            allow_redirects=True, timeout=aiohttp.ClientTimeout(total=MCP_RPC_TIMEOUT))
+        r = await session.post(url, data=json.dumps(rpc).encode("utf-8"), headers=h,
+                               allow_redirects=True,
+                               timeout=aiohttp.ClientTimeout(total=MCP_RPC_TIMEOUT))
         raw = await r.content.read(MCP_RPC_MAX + 1)
         ctype = r.headers.get("Content-Type")
-        # Streamable-HTTP servers mint a session on initialize and want it echoed on every
-        # later call. The browser can't read a cross-origin response header, so surface it
-        # here for the client to store and send back as Mcp-Session-Id.
         session_id = r.headers.get("Mcp-Session-Id") or r.headers.get("mcp-session-id")
         await r.release()
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-        return web.json_response({"error": f"MCP server unreachable: {e}"}, status=502)
+        raise ComfyError(f"MCP server unreachable: {e}")
     if len(raw) > MCP_RPC_MAX:
-        return web.json_response({"error": "MCP response too large"}, status=502)
-    try:
-        out = _mcp_parse_response(ctype, raw.decode("utf-8", "replace"))
-    except ComfyError as e:
-        return web.json_response({"error": str(e)}, status=502)
-    if session_id and isinstance(out, dict):
-        out["_mcp_session"] = session_id   # reserved envelope key; client echoes it back
-    return web.json_response(out)
+        raise ComfyError("MCP response too large")
+    obj = _mcp_parse_response(ctype, raw.decode("utf-8", "replace"))
+    if isinstance(obj, dict) and obj.get("error"):
+        err = obj["error"]
+        raise ComfyError("MCP error: " + str(err.get("message") if isinstance(err, dict) else err))
+    return (obj.get("result") if isinstance(obj, dict) else obj), session_id
 
 
 def _parse_keenable(data, n):
@@ -25416,7 +25644,6 @@ def make_app():
     # Registered on the plain router (not swagger) so path params and the
     # sendBeacon POST body aren't subject to swagger request validation.
     app.router.add_post("/v1/web/fetch", handle_web_fetch)
-    app.router.add_post("/v1/mcp/rpc", handle_mcp_rpc)
     app.router.add_post("/v1/web/search", handle_web_search)
     app.router.add_get("/api/chats", handle_chats_get)
     app.router.add_get("/api/chats/{cid}", handle_chat_get)

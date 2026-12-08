@@ -1172,24 +1172,6 @@ table.sheet input.sheet-in:focus{outline:2px solid var(--accent);outline-offset:
 .tool-opt .tool-txt{display:flex;flex-direction:column}
 .tool-opt .tool-txt b{font-weight:500;font-size:var(--fs-md);color:var(--text)}
 .tool-opt .tool-txt small{color:var(--text-dim);font-size:var(--fs-2xs);margin-top:1px}
-/* MCP: a compact server-manager tucked under its toggle in the tools popover. */
-.mcp-panel{display:none;margin:2px 0 6px;padding:7px var(--sp-2) 2px;border-left:2px solid var(--border-strong)}
-.mcp-panel.open{display:block}
-.mcp-list{display:flex;flex-direction:column;gap:4px;margin-bottom:6px}
-.mcp-list:empty{display:none}
-.mcp-row{display:flex;align-items:center;gap:6px;font-size:var(--fs-2xs)}
-.mcp-row input[type=checkbox]{flex-shrink:0}
-.mcp-row .mcp-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
-.mcp-row .mcp-n{color:var(--text-faint);font-family:var(--font-mono)}
-.mcp-row .mcp-del{flex-shrink:0;background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:var(--fs-md);line-height:1;padding:0 2px}
-.mcp-row .mcp-del:hover{color:var(--text)}
-.mcp-add{display:flex;gap:4px}
-.mcp-add input{flex:1;min-width:0;font-size:var(--fs-2xs);padding:4px 6px;background:var(--surface-2,var(--surface));color:var(--text);border:1px solid var(--border-strong);border-radius:var(--r-md)}
-.mcp-add input#mcpTok{flex:0 0 72px}
-.mcp-add button{flex-shrink:0;font-size:var(--fs-2xs);padding:4px 9px;background:var(--surface-2,var(--surface));color:var(--text);border:1px solid var(--border-strong);border-radius:var(--r-md);cursor:pointer}
-.mcp-add button:hover{border-color:var(--text-dim)}
-.mcp-msg{font-size:var(--fs-2xs);color:var(--text-dim);margin-top:4px;min-height:1em}
-.mcp-msg:empty{min-height:0}
 /* Grouped composer: one bordered box around the WHOLE thing — the controls row (.field), the
    attachment/queued rows, AND the input row (textarea + attach/send) are all siblings, so a
    .composer wrapper boxes them together with a single focus ring. The model query keeps its own
@@ -1595,12 +1577,6 @@ body.dragging-image .hist-item{cursor:grabbing}
 <label class="tool-opt"><input type="checkbox" id="toolAgents"><span class="tool-txt"><b>Sub-agents</b><small>Split a task across parallel agents</small></span></label>
 <label class="tool-opt"><input type="checkbox" id="toolDocs"><span class="tool-txt"><b>Documents</b><small>Write &amp; edit documents</small></span></label>
 <label class="tool-opt"><input type="checkbox" id="toolDyva"><span class="tool-txt"><b>Dyva</b><small>Ask about dyva from its docs and search your past chats</small></span></label>
-<label class="tool-opt"><input type="checkbox" id="toolMcp"><span class="tool-txt"><b>MCP servers</b><small>Borrow tools from a remote MCP server</small></span></label>
-<div id="mcpPanel" class="mcp-panel">
-<div id="mcpList" class="mcp-list"></div>
-<div class="mcp-add"><input id="mcpUrl" type="url" placeholder="https://mcp.example.com" autocomplete="off" spellcheck="false"><input id="mcpTok" type="text" placeholder="token (optional)" autocomplete="off" spellcheck="false"><button id="mcpAdd" type="button">Add</button></div>
-<div id="mcpMsg" class="mcp-msg"></div>
-</div>
 </div>
 </div>
 <button id="docToggle" class="mp-tool" title="Documents" style="display:none"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg></button>
@@ -5204,7 +5180,7 @@ var TOOL_LABELS=[
 ];
 function _toolFlags(){
   return {imageOn:imageOn,videoOn:videoOn,speechOn:speechOn,
-          webOn:webOn,hostOn:hostOn,agentsOn:agentsOn,docsOn:docsOn,dyvaOn:dyvaOn,mcpOn:mcpOn,toolsOff:toolsOff};
+          webOn:webOn,hostOn:hostOn,agentsOn:agentsOn,docsOn:docsOn,dyvaOn:dyvaOn,toolsOff:toolsOff};
 }
 function enabledToolNames(){
   var live=_toolFlags();
@@ -5770,26 +5746,7 @@ async function runStream(chatId,chatCreated,chatTitle,model,msgs,bubble,depth,ex
         results.push({text:_dl.join('\n')});
         continue;
       }
-      if(fn.name&&fn.name.indexOf('mcp__')===0){
-        // A tool borrowed from a connected MCP server: resolve it, relay tools/call
-        // through the proxy, and hand the flattened content back to the model.
-        var mr=mcpResolve(fn.name);
-        if(!mr){
-          results.push({text:'That MCP tool is no longer connected (the server may have been removed). Continue without it.',
-                        md:'`\ud83d\udd0c mcp: not connected`'});
-        }else{
-          setStatus('calling '+mr.tool+'\u2026');
-          try{
-            var mres=await mcpRpc(mr.server,'tools/call',{name:mr.tool,arguments:args},ac.signal);
-            results.push({text:mcpResultText(mres),
-                          md:'`\ud83d\udd0c '+(mr.server.name||'mcp')+' \u203a '+mr.tool+'`'});
-          }catch(ex){
-            if(ac.signal.aborted)return;
-            results.push({text:mr.tool+' (MCP) failed: '+(ex&&ex.message||ex)+'. Continue without it or tell the user.',
-                          md:'`\u26a0 mcp: '+String(ex&&ex.message||ex).replace(/`/g,"'")+'`'});
-          }
-        }
-      }else if(fn.name==='generate_image'){
+      if(fn.name==='generate_image'){
         setStatus('generating image\u2026');
         try{
           var ib={prompt:String(args.prompt||'').trim().slice(0,2000)};
@@ -7471,9 +7428,8 @@ var toolWebChk=document.getElementById('toolWeb');
 var toolHostChk=document.getElementById('toolHost');
 var toolAgentsChk=document.getElementById('toolAgents');
 var toolDyvaChk=document.getElementById('toolDyva');
-var toolMcpChk=document.getElementById('toolMcp');
 var toolsOffChk=document.getElementById('toolsOff');
-var imageOn=false,docsOn=false,speechOn=false,videoOn=false,webOn=false,hostOn=false,agentsOn=false,dyvaOn=false,mcpOn=false;
+var imageOn=false,docsOn=false,speechOn=false,videoOn=false,webOn=false,hostOn=false,agentsOn=false,dyvaOn=false;
 // DISPLAY-only toggle (not a model tool): render preview cards for links in replies.
 // Link preview cards always render — no toggle. (Was optional on a thin security
 // argument about outbound preview fetches; not worth a line in an already-long menu.)
@@ -7496,114 +7452,9 @@ try{agentsOn=localStorage.getItem('dyva_tools_agents')==='1'}catch(e){}
 // gates the whole group so none of their schemas ship until it's on, keeping the chat
 // context clean for models that don't need them.
 try{dyvaOn=localStorage.getItem('dyva_tools_dyva')==='1'}catch(e){}
-try{mcpOn=localStorage.getItem('dyva_tools_mcp')==='1'}catch(e){}
-// ---- MCP servers (the chat borrowing a remote MCP server's tools) ----
-// The whole feature's state lives HERE, in the browser: a list of connected servers, each
-// with its discovered tools and (optionally) a user-pasted token + Streamable-HTTP session
-// id. dyva only relays calls via /v1/mcp/rpc and keeps nothing. Tools are namespaced
-// mcp__<slug>__<tool> so they can't collide with the built-in tools.
-function mcpServers(){try{return JSON.parse(localStorage.getItem('dyva_mcp_servers')||'[]')||[]}catch(e){return[]}}
-function mcpSave(l){try{localStorage.setItem('dyva_mcp_servers',JSON.stringify(l||[]))}catch(e){}}
-function _mcpSlug(url){return String(url||'').toLowerCase().replace(/^https?:\/\//,'').replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,40)||'mcp';}
-function _mcpAuth(tok){return /^bearer\s/i.test(tok)?tok:('Bearer '+tok);}
-// One JSON-RPC round-trip through the proxy. Captures a Streamable-HTTP session id (surfaced
-// by the proxy as _mcp_session) onto the server record, and echoes it back on later calls.
-async function mcpRpc(srv,method,params,signal){
-  var body={url:srv.url,rpc:{jsonrpc:'2.0',id:Date.now(),method:method,params:params||{}}};
-  var h={};
-  if(srv.token)h.Authorization=_mcpAuth(srv.token);
-  if(srv.session)h['Mcp-Session-Id']=srv.session;
-  if(Object.keys(h).length)body.headers=h;
-  var r=await fetch('v1/mcp/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:signal});
-  var j=await r.json().catch(function(){return{};});
-  if(!r.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
-  if(j&&j._mcp_session)srv.session=j._mcp_session;
-  if(j&&j.error)throw new Error((j.error&&j.error.message)||String(j.error));
-  return j&&j.result;
-}
-// OpenAI function defs for every enabled server's tools, injected by buildTools().
-function mcpToolDefs(){
-  var defs=[];
-  mcpServers().forEach(function(s){
-    if(s.on===false)return;
-    (s.tools||[]).forEach(function(t){
-      var nm='mcp__'+s.slug+'__'+String(t.name).replace(/[^a-zA-Z0-9_-]/g,'_');
-      defs.push({type:'function',function:{name:nm.slice(0,64),
-        description:(t.description||t.name)+' — via MCP server '+(s.name||s.url),
-        parameters:t.inputSchema||{type:'object',properties:{}}}});
-    });
-  });
-  return defs;
-}
-// mcp__<slug>__<tool> -> {server, tool}. Tool names were sanitized for the wire, so match
-// each server's real tool names through the same sanitizer.
-function mcpResolve(name){
-  if(String(name).indexOf('mcp__')!==0)return null;
-  var rest=name.slice(5),i=rest.indexOf('__');if(i<0)return null;
-  var slug=rest.slice(0,i),wire=rest.slice(i+2);
-  var s=mcpServers().filter(function(x){return x.slug===slug})[0];if(!s)return null;
-  var real=(s.tools||[]).map(function(t){return t.name;})
-           .filter(function(n){return String(n).replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,64-5-slug.length-2)===wire||n===wire;})[0];
-  return real?{server:s,tool:real}:(s.tools&&s.tools.length?{server:s,tool:wire}:null);
-}
-// MCP tools/call returns content blocks; flatten to text the model can read.
-function mcpResultText(res){
-  if(res===undefined||res===null)return '(the MCP tool returned nothing)';
-  var c=res.content;
-  if(!Array.isArray(c))return (typeof res==='string'?res:JSON.stringify(res)).slice(0,20000);
-  var parts=c.map(function(b){
-    if(b&&b.type==='text')return b.text||'';
-    if(b&&b.type==='image')return '[the MCP tool returned an image]';
-    if(b&&b.type==='resource'&&b.resource)return b.resource.text||('[resource '+(b.resource.uri||'')+']');
-    return b&&b.text?b.text:'';
-  }).filter(Boolean);
-  var txt=parts.join('\n').trim()||JSON.stringify(res).slice(0,20000);
-  if(res.isError)txt='(the MCP tool reported an error)\n'+txt;
-  return txt.slice(0,20000);
-}
-function mcpMsg(t){var el=document.getElementById('mcpMsg');if(el)el.textContent=t||'';}
-function mcpRender(){
-  var panel=document.getElementById('mcpPanel'),list=document.getElementById('mcpList');
-  if(!panel||!list)return;
-  panel.classList.toggle('open',mcpOn);
-  var servers=mcpServers();list.innerHTML='';
-  servers.forEach(function(s){
-    var row=document.createElement('div');row.className='mcp-row';
-    var cb=document.createElement('input');cb.type='checkbox';cb.checked=s.on!==false;
-    cb.title='Use this server’s tools';
-    cb.addEventListener('change',function(){var l=mcpServers();var m=l.filter(function(x){return x.slug===s.slug})[0];if(m){m.on=cb.checked;mcpSave(l);paintTools();_persistChatTools();}});
-    var nm=document.createElement('span');nm.className='mcp-name';nm.title=s.url;
-    nm.textContent=s.name||s.url;
-    var n=document.createElement('span');n.className='mcp-n';n.textContent=(s.tools||[]).length+'×';
-    var del=document.createElement('button');del.className='mcp-del';del.type='button';del.textContent='×';
-    del.title='Remove this server';
-    del.addEventListener('click',function(){mcpSave(mcpServers().filter(function(x){return x.slug!==s.slug}));mcpRender();paintTools();_persistChatTools();});
-    row.appendChild(cb);row.appendChild(nm);row.appendChild(n);row.appendChild(del);list.appendChild(row);
-  });
-}
-async function mcpAddServer(url,token){
-  url=String(url||'').trim();if(!url)return;
-  if(!/^https?:\/\//i.test(url))url='https://'+url;
-  var list=mcpServers();
-  var base=_mcpSlug(url),slug=base,k=2;while(list.some(function(s){return s.slug===slug}))slug=base+'_'+(k++);
-  var srv={url:url,token:String(token||'').trim(),name:url.replace(/^https?:\/\//,'').replace(/\/+$/,''),slug:slug,tools:[],on:true,session:null};
-  mcpMsg('connecting…');
-  try{
-    await mcpRpc(srv,'initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'dyva',version:'1'}});
-    var tl=await mcpRpc(srv,'tools/list',{});
-    srv.tools=((tl&&tl.tools)||[]).map(function(t){return {name:t.name,description:t.description||'',inputSchema:t.inputSchema||{type:'object',properties:{}}};});
-    if(!srv.tools.length){mcpMsg('connected, but it exposes no tools');}
-    list.push(srv);mcpSave(list);
-    if(!mcpOn){mcpOn=true;try{localStorage.setItem('dyva_tools_mcp','1')}catch(e){}}
-    if(srv.tools.length)mcpMsg('added '+(srv.name)+' — '+srv.tools.length+' tool'+(srv.tools.length===1?'':'s'));
-    var uEl=document.getElementById('mcpUrl'),tEl=document.getElementById('mcpTok');
-    if(uEl)uEl.value='';if(tEl)tEl.value='';
-    mcpRender();paintTools();_persistChatTools();
-  }catch(ex){mcpMsg('could not connect: '+(ex&&ex.message||ex));}
-}
 // ask_question has no toggle — it is always available (see buildTools), so it is
 // deliberately excluded from anyToolsOn (it must not keep the wrench lit).
-function anyToolsOn(){return !toolsOff&&(imageOn||docsOn||speechOn||videoOn||webOn||hostOn||agentsOn||dyvaOn||mcpOn)}
+function anyToolsOn(){return !toolsOff&&(imageOn||docsOn||speechOn||videoOn||webOn||hostOn||agentsOn||dyvaOn)}
 // Full docs live on the tool defs; read_docs serves them on demand so the tool
 // list sent every turn can carry only a terse one-liner per tool. TOOL_DEFS maps
 // name -> the full function object (kept intact); buildTools terses a COPY.
@@ -7784,9 +7635,7 @@ function buildTools(){
   // deprecated — the date now rides in on every system prompt (see _sysPreamble),
   // so it is no longer offered. Its handler survives as a harmless fallback below
   // in case a model invents the call.
-  // MCP tools are user-added and kept FULL (not tersed, no help-doc fallback) — their
-  // schemas come from the server. Appended after the terse step, like ask/save.
-  return out.concat([ASK_TOOL,SAVE_MEMORY_TOOL]).concat(mcpOn?mcpToolDefs():[]);
+  return out.concat([ASK_TOOL,SAVE_MEMORY_TOOL]);
 }
 // wrench stays lit whenever any tool is enabled
 function paintTools(){
@@ -7800,8 +7649,6 @@ function paintTools(){
   if(toolHostChk)toolHostChk.checked=hostOn;
   if(toolAgentsChk)toolAgentsChk.checked=agentsOn;
   if(toolDyvaChk)toolDyvaChk.checked=dyvaOn;
-  if(toolMcpChk)toolMcpChk.checked=mcpOn;
-  if(typeof mcpRender==='function')mcpRender();
   if(toolsOffChk)toolsOffChk.checked=toolsOff;
   // when everything's disabled, grey out the per-tool list so it reads as moot
   if(toolsPop)toolsPop.classList.toggle('all-off',toolsOff);
@@ -7834,7 +7681,7 @@ function _applyChatTools(){
   var t=currentChat&&currentChat.tools;
   if(!t||typeof t!=='object')return;   // no per-chat setting -> keep the default
   imageOn=!!t.imageOn;docsOn=!!t.docsOn;speechOn=!!t.speechOn;
-  videoOn=!!t.videoOn;webOn=!!t.webOn;hostOn=!!t.hostOn;agentsOn=!!t.agentsOn;dyvaOn=!!t.dyvaOn;mcpOn=!!t.mcpOn;toolsOff=!!t.toolsOff;
+  videoOn=!!t.videoOn;webOn=!!t.webOn;hostOn=!!t.hostOn;agentsOn=!!t.agentsOn;dyvaOn=!!t.dyvaOn;toolsOff=!!t.toolsOff;
   paintTools();
 }
 toolImageChk.addEventListener('change',function(){
@@ -7882,23 +7729,6 @@ if(toolDyvaChk)toolDyvaChk.addEventListener('change',function(){
   try{localStorage.setItem('dyva_tools_dyva',dyvaOn?'1':'0')}catch(e){}
   paintTools();_persistChatTools();
 });
-if(toolMcpChk)toolMcpChk.addEventListener('change',function(){
-  mcpOn=this.checked;
-  try{localStorage.setItem('dyva_tools_mcp',mcpOn?'1':'0')}catch(e){}
-  paintTools();_persistChatTools();
-});
-// Add-a-server: Enter in the URL box or the Add button. Keep clicks inside the panel from
-// closing the popover (the document click handler below closes it otherwise).
-(function(){
-  var addBtn=document.getElementById('mcpAdd'),urlEl=document.getElementById('mcpUrl'),
-      tokEl=document.getElementById('mcpTok'),panel=document.getElementById('mcpPanel');
-  if(panel)panel.addEventListener('click',function(e){e.stopPropagation();});
-  function add(){if(urlEl)mcpAddServer(urlEl.value,tokEl?tokEl.value:'');}
-  if(addBtn)addBtn.addEventListener('click',add);
-  if(urlEl)urlEl.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();add();}});
-  if(tokEl)tokEl.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();add();}});
-  if(typeof mcpRender==='function')mcpRender();
-})();
 document.addEventListener('click',function(){toolsPop.classList.remove('open')});
 document.addEventListener('keydown',function(e){if(e.key==='Escape')toolsPop.classList.remove('open')});
 paintTools();
