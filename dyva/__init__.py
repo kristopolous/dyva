@@ -8108,7 +8108,7 @@ _OLLAMA_ONLY = ("options", "keep_alive", "format", "template", "context", "raw",
 # dyva-internal routing hints attached to a job's params (sub-agent orchestration
 # and host-spread). They must be stripped before a request goes to any upstream
 # host — they mean nothing there, and a strict OpenAI host 400s on unknown fields.
-_DYVA_INTERNAL = ("dyva_agent", "spread", "scratch", "agent_name", "_dyva_continue")
+_DYVA_INTERNAL = ("dyva_agent", "spread", "scratch", "agent_name", "_dyva_continue", "dyva_userhash")
 
 
 def _oai_data_url(b64):
@@ -8580,6 +8580,33 @@ async def _post_follow(session, url, *, json, timeout):
     return resp
 
 
+# reasoning_effort levels, least to most. A host whose chat template rejects a value names
+# the ones it DOES accept; we snap the requested level to the nearest of those.
+_REASONING_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+def _snap_reasoning_effort(requested, body):
+    """A chat template that doesn't accept a `reasoning_effort` value 400s and names the
+    levels it supports ("... supported levels: low, high, xhigh"). Return the supported
+    level NEAREST to the one asked for — ties round UP, toward more reasoning, so a snap
+    never silently thinks less than the caller asked. Return None when the body names no
+    level we recognise (the caller then drops the field so the call still lands)."""
+    parts = re.split(r"supported level[s]?", body or "", maxsplit=1, flags=re.I)
+    if len(parts) < 2:
+        return None
+    supported = re.findall(r"(?i)\b(" + "|".join(_REASONING_ORDER) + r")\b", parts[1])
+    supported = list(dict.fromkeys(s.lower() for s in supported))   # dedupe, keep first-seen order
+    req = (requested or "").strip().lower()
+    if not supported or req in supported:
+        return None
+    try:
+        want = _REASONING_ORDER.index(req)
+    except ValueError:
+        want = len(_REASONING_ORDER)        # an unknown request snaps to the highest offered
+    return min(supported, key=lambda s: (abs(_REASONING_ORDER.index(s) - want),
+                                         -_REASONING_ORDER.index(s)))
+
+
 async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=None):
     """Send one chat request to a single host IN ITS OWN DIALECT, and return the
     open response. This is the primitive every chat send should go through — the
@@ -8608,6 +8635,7 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
     tried = []   # per-dialect outcome (status + body peek), surfaced if BOTH miss
     _think_dropped = False   # one-shot: retry a host once without `think` if it 400s
     _prefill_dropped = False  # one-shot: retry once as the aside shape if prefill 400s
+    _reasoning_snapped = False  # one-shot: retry once with a supported reasoning_effort if it 400s
     for attempt_oai in (oai, not oai):
         ep = (("/v1/completions" if endpoint == "/api/generate"
                else "/v1/chat/completions") if attempt_oai else endpoint)
@@ -8684,6 +8712,13 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
                      f"after {time.time()-_t0:.1f}s")
             raise
         log.info(f"[{rid}] resp {host}{ep} HTTP {resp.status} in {time.time()-_t0:.1f}s")
+        # Read a 400 body once, up front, so the capability-mismatch retries below can match on
+        # it. An error is never a stream, and aiohttp caches the read, so the later peek still
+        # sees it — no drain, no re-fetch.
+        _err_body = ""
+        if resp.status == 400:
+            with contextlib.suppress(Exception):
+                _err_body = await resp.text()
         # A model that doesn't support the `think` field 400s ("... does not support
         # thinking"). That's a capability mismatch, not a bad host — and EVERY host
         # serving this model would reject it identically, so failing over would sink
@@ -8722,6 +8757,32 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
                          f"after {time.time()-_t0:.1f}s")
                 raise
             log.info(f"[{rid}] resp {host}{ep} HTTP {resp.status} in {time.time()-_t0:.1f}s (deprefill)")
+        # A chat template that only accepts some reasoning_effort levels 400s on the rest
+        # ("reasoning_effort \"medium\" is not supported ... supported levels: low, high,
+        # xhigh"). Like the think/prefill mismatches above, EVERY host serving this model
+        # rejects it identically, so failing over sinks the race — snap to the nearest
+        # supported level (ties round up) and retry this same host ONCE.
+        elif (resp.status == 400 and not _reasoning_snapped and p.get("reasoning_effort")
+              and "reasoning_effort" in _err_body and "supported level" in _err_body.lower()):
+            _reasoning_snapped = True
+            _was = p.get("reasoning_effort")
+            _snap = _snap_reasoning_effort(_was, _err_body)
+            with contextlib.suppress(Exception):
+                await resp.release()
+            if _snap:
+                p = dict(p, reasoning_effort=_snap)
+                log.info(f"[{rid}] {host}{ep} 400 reasoning_effort={_was!r} unsupported — retrying as {_snap!r}")
+            else:
+                p = {k: v for k, v in p.items() if k != "reasoning_effort"}
+                log.info(f"[{rid}] {host}{ep} 400 reasoning_effort={_was!r} unsupported — retrying without it")
+            _t0 = time.time()
+            try:
+                resp = await _post_follow(session, f"{host}{ep}", json=p, timeout=_mk_to(p))
+            except Exception as e:
+                log.info(f"[{rid}] err {host}{ep} {(' '.join(str(e).split())[:160] or type(e).__name__)} "
+                         f"after {time.time()-_t0:.1f}s")
+                raise
+            log.info(f"[{rid}] resp {host}{ep} HTTP {resp.status} in {time.time()-_t0:.1f}s (reasoning_effort)")
         # Decide: hand this response back, or fall over to the OTHER dialect. A wrong-DIALECT
         # miss ("this endpoint isn't served here") is detected from the BODY, not just the
         # status — some OpenAI gateways answer /api/chat with "Unexpected endpoint or method"
@@ -14815,6 +14876,12 @@ async def handle_chat_job_submit(request):
         return web.json_response({"id": jid, "status": JOB_COMPLETED,
                                  "polling_url": f"/api/chat/jobs/{jid}"})
 
+    # Carry the caller's identity (the user=…;pass=… api-key bag) into the detached job as an
+    # internal param, so _run_chat_job can inject + intercept this user's session/MCP tools the
+    # same way _proxy_chat does for the direct completion path. Anonymous -> absent -> no-op.
+    _uh = _userhash_from_request(request)
+    if _uh:
+        body["dyva_userhash"] = _uh
     jid = await _job_new("text", body, model=model)
     _job_dispatch(request.app, jid)
     return web.json_response({"id": jid, "status": JOB_PENDING,
@@ -20878,6 +20945,18 @@ async def _run_chat_job(session, jid):
         return
 
     agentic = bool(params.get("dyva_agent"))
+    # Session/MCP tools on the DASHBOARD chat (the detached job path), the same rail _proxy_chat
+    # runs for the direct completion path. Double-gated exactly as there — an identified user AND
+    # a request that already carries tools — and never on a sub-agent job (which has its own tool
+    # set). When set, dyva's tools are injected and the tap below intercepts a call to one of
+    # them: it's withheld from the dashboard's NDJSON buffer, run server-side, and the model's
+    # real answer streams on. The caller's own tools pass through untouched. See
+    # brainstorm/user-account.md.
+    session_tap = None
+    _uh = params.get("dyva_userhash")
+    if _uh and not agentic and opayload.get("tools"):
+        opayload["tools"] = _inject_session_tools(opayload.get("tools"), _uh)
+        session_tap = _SessionToolTap(_uh)
     # Sub-agents register as kind "agent" so the worker panel keeps stop/skip on
     # them even while they're in a phase (e.g. fetching) — a plain "text" worker
     # loses its controls once it has a phase, which hid them for the whole fetch.
@@ -20900,7 +20979,11 @@ async def _run_chat_job(session, jid):
         w["skip"] = _do_skip
 
     errors = []
-    max_rounds = AGENT_MAX_ROUNDS if agentic else 1
+    # Agent jobs loop for their own tools; a plain chat runs once — UNLESS our session/MCP tap is
+    # live, in which case it may take up to SESSION_MAX_ROUNDS server-side tool turns (plus the
+    # final answer turn), exactly like _proxy_chat's session-tool loop.
+    max_rounds = (AGENT_MAX_ROUNDS if agentic
+                  else (SESSION_MAX_ROUNDS + 1 if session_tap is not None else 1))
     # Batch spread: a `spread` index rotates this job's host order so parallel
     # same-model sub-agents each hedge on a DIFFERENT host instead of all racing
     # to the sticky one. Job-local — global routing/reputation is untouched.
@@ -21027,6 +21110,8 @@ async def _run_chat_job(session, jid):
                 # for this same generation, until one completes or the pool is
                 # exhausted.
                 while servers:
+                    if session_tap is not None:
+                        session_tap.reset()   # fresh per-leg capture, like _proxy_chat per streaming leg
                     result, errs, stopped = await _race_servers(
                         session, model, servers, dict(opayload),
                         do_stream=True, remote=None, caps=req_caps,
@@ -21076,11 +21161,18 @@ async def _run_chat_job(session, jid):
                             except Exception:
                                 return None, False
                         _m = obj.get("message") or {}
-                        tcs = _m.get("tool_calls")
+                        # Session/MCP tap: strip OUR prefixed tool-call fragments out of what
+                        # reaches the dashboard buffer (they're run server-side, not by the
+                        # browser) and accumulate them. None == the whole delta was ours. Without
+                        # a tap, _fwd is the message unchanged and the path below is byte-for-byte
+                        # as before. Harvest tool_calls / content from the forwarded view so the
+                        # agent loop and skip-continuation only ever see client-visible output.
+                        _fwd = session_tap.filter(_m) if session_tap is not None else _m
+                        tcs = (_fwd or {}).get("tool_calls")
                         if tcs:
                             round_tcs.extend(tcs)
-                        if _m.get("content"):
-                            partial[0] += _m["content"]   # for skip-continuation
+                        if (_fwd or {}).get("content"):
+                            partial[0] += _fwd["content"]   # for skip-continuation
                         if obj.get("done") or obj.get("eval_count") is not None:
                             # Capture the chunk that carries token stats for accounting.
                             # Two wrinkles this must survive:
@@ -21093,7 +21185,16 @@ async def _run_chat_job(session, jid):
                             prev = done_obj[0]
                             if prev is None or obj.get("eval_count") is not None or prev.get("eval_count") is None:
                                 done_obj[0] = obj
-                        return json.dumps(obj, ensure_ascii=False), bool(obj.get("done"))
+                        if session_tap is None or _fwd is _m:
+                            # No tap, or the tap passed the message through unchanged (the common
+                            # case, incl. every content/done chunk) — serialize the ORIGINAL obj
+                            # untouched, so a chunk that had no `message` key still doesn't.
+                            return json.dumps(obj, ensure_ascii=False), bool(obj.get("done"))
+                        if _fwd is None:
+                            # The whole delta was ours (no visible content) — buffer nothing, but
+                            # still report `done` so the pump finishes the turn.
+                            return None, bool(obj.get("done"))
+                        return json.dumps(dict(obj, message=_fwd), ensure_ascii=False), bool(obj.get("done"))
 
                     async def _pump():
                         # first_line was already read off the socket by the race
@@ -21274,6 +21375,19 @@ async def _run_chat_job(session, jid):
 
             if status != "ok":
                 break   # no host completed this round -> fail below
+
+            # Our prefixed session/MCP tool(s) fired this turn (and no CLIENT tool did): run them
+            # inside dyva, append the assistant tool-call turn + results, and loop to stream the
+            # model's real answer — the dashboard never sees our calls. Mixed turns (a client tool
+            # also called) relay instead, so the browser runs its tool. Mirrors _proxy_chat.
+            if (session_tap is not None and session_tap.has_capture()
+                    and not session_tap.saw_client_tool() and _round < max_rounds - 1):
+                _set_worker_phase(job_wid, "running tools")
+                await _job_set(jid, phase="running tools")
+                opayload["messages"] = await _session_loop_step(
+                    session, session_tap.userhash, session_tap.captured(), opayload["messages"])
+                session_tap.reset()
+                continue
 
             # A completed turn. If this is an agent job that asked for tools and
             # rounds remain, run them in dyva and loop; otherwise it's the final

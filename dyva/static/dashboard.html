@@ -6623,7 +6623,7 @@ async function runStream(chatId,chatCreated,chatTitle,model,msgs,bubble,depth,ex
       // Floor the context gauge with the size of what we're actually sending (full
       // history + tool results + schemas) — the real "conversation aggregate".
       noteCtxTokens(chatId,_payloadCtxTokens(_payload));
-      var sresp=await fetch('api/chat/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(_payload),signal:ac.signal});
+      var sresp=await fetch('api/chat/jobs',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},_chatAuthHeaders()),body:JSON.stringify(_payload),signal:ac.signal});
       if(!sresp.ok){
         clearInflight();
         var msg='HTTP '+sresp.status;
