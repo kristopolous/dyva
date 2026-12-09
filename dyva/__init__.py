@@ -8729,6 +8729,27 @@ def _normalize_tool_schemas(tools):
     return out
 
 
+def _normalize_tool_choice(tc):
+    """Coerce tool_choice to what strict OpenAI-compat hosts accept — a string none|auto|required.
+    The OBJECT form (force a specific function) 400s them ('Invalid tool_choice type: object'),
+    failing the whole race on our payload. A forced-function / any / tool object means 'definitely
+    call a tool' -> 'required'; an auto/none object or an unknown string -> its plain equivalent.
+    A valid string passes through. (dyva races heterogeneous hosts; the string forms are universal,
+    so this never breaks a host that DID support the object form.)"""
+    if tc is None:
+        return None
+    if isinstance(tc, str):
+        return tc if tc in ("none", "auto", "required") else "auto"
+    if isinstance(tc, dict):
+        t = tc.get("type")
+        if t in ("function", "tool", "any"):
+            return "required"
+        if t == "none":
+            return "none"
+        return "auto"
+    return "auto"
+
+
 def _short_err(status, body):
     """A compact one-line feed message for a non-200 host response. Pulls the real text out of
     the common error shapes — OpenAI `{error:{message}}`, a bare `{error: "<zod json array>"}`
@@ -8797,6 +8818,13 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
             # here (the one place every dialect/path funnels through) so one malformed client or
             # MCP tool can't 400 the whole race on our payload.
             p["tools"] = _normalize_tool_schemas(p["tools"])
+        if "tool_choice" in p:
+            # ...and the object/force-a-tool tool_choice form 400s strict hosts the same way.
+            _tc = _normalize_tool_choice(p["tool_choice"])
+            if _tc is None:
+                p.pop("tool_choice", None)
+            else:
+                p["tool_choice"] = _tc
         # Carry-forward continuation: a partial answer from a skipped/dropped host, shaped
         # per THIS host (prefill where supported, else the aside) — see _apply_continuation.
         _cont_prefill = False

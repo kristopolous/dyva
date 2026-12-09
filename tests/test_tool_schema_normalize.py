@@ -81,6 +81,33 @@ def test_short_err_strips_html_from_a_gateway_page():
     assert "<" not in out and "502 Bad Gateway" in out
 
 
+# ---- tool_choice coercion (strict hosts take only none|auto|required) ------
+
+def test_tool_choice_valid_strings_pass():
+    for s in ("none", "auto", "required"):
+        assert dyva._normalize_tool_choice(s) == s
+
+
+def test_tool_choice_object_force_a_function_becomes_required():
+    # {"type":"function","function":{"name":"x"}} = "definitely call a tool" -> required
+    assert dyva._normalize_tool_choice(
+        {"type": "function", "function": {"name": "get_weather"}}) == "required"
+
+
+def test_tool_choice_anthropic_shapes():
+    assert dyva._normalize_tool_choice({"type": "any"}) == "required"
+    assert dyva._normalize_tool_choice({"type": "tool", "name": "x"}) == "required"
+    assert dyva._normalize_tool_choice({"type": "auto"}) == "auto"
+
+
+def test_tool_choice_unknown_string_falls_back_to_auto():
+    assert dyva._normalize_tool_choice("whatever") == "auto"
+
+
+def test_tool_choice_none_stays_none():
+    assert dyva._normalize_tool_choice(None) is None
+
+
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-v"]))
