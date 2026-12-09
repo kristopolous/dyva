@@ -44,6 +44,19 @@ def test_peek_is_bounded_to_the_recent_tail():
         dyva._workers.pop(wid, None)
 
 
+def test_content_and_thinking_are_counted_separately():
+    wid = "peek-count"
+    _mk(wid)
+    try:
+        dyva._worker_peek(wid, "hello")                 # 5 content chars
+        dyva._worker_peek(wid, "why...", kind="thinking")   # 6 thinking chars
+        dyva._worker_peek(wid, "!")                     # +1 content
+        assert dyva._workers[wid]["peek_chars"] == 6    # a thinking loop with 0 content is now
+        assert dyva._workers[wid]["peek_think"] == 6    # distinguishable from a dead-silent hang
+    finally:
+        dyva._workers.pop(wid, None)
+
+
 def test_peek_is_best_effort_on_unknown_or_empty():
     # an unknown wid or an empty delta must never raise out of the hot stream path.
     dyva._worker_peek("no-such-worker", "x")

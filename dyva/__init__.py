@@ -1758,11 +1758,13 @@ def _worker_snapshot():
 PEEK_TAIL_MAX = 600
 
 
-def _worker_peek(wid, text):
-    """Append streamed content to a worker's bounded recent-output tail and stamp the last-token
-    time, so the Workers view can SHOW what's coming through: a growing tail (and a near-zero
-    last-token age) means live, a frozen tail with a climbing age means stalled. Best-effort and
-    bounded — it holds at most PEEK_TAIL_MAX chars and never raises into the stream path."""
+def _worker_peek(wid, text, kind="content"):
+    """Record a worker's streamed output for the live peek. Appends to a bounded recent-output
+    tail, stamps the last-token time, and bumps a PER-KIND char counter: `content` vs `thinking`.
+    The split is the whole point of diagnosing a straggler — a model stuck in a THINKING LOOP
+    emits reasoning tokens and zero content, so without counting thinking it looks identical to a
+    dead-silent hang ('0 tokens') when it's actually spewing 100k chars of reasoning. The delta is
+    pushed (tagged by kind) to any tap listeners. Best-effort, bounded, never raises."""
     if not wid or not text:
         return
     w = _workers.get(wid)
@@ -1770,7 +1772,9 @@ def _worker_peek(wid, text):
         t = (w.get("peek") or "") + text
         w["peek"] = t[-PEEK_TAIL_MAX:] if len(t) > PEEK_TAIL_MAX else t
         w["last_token"] = time.time()
-    _worker_tap_push(wid, text)
+        k = "peek_think" if kind == "thinking" else "peek_chars"
+        w[k] = w.get(k, 0) + len(text)
+    _worker_tap_push(wid, kind, text)
 
 
 # Content TAP: live `tail -f` of one worker's output. A listener (the dashboard's peek pane)
@@ -1782,13 +1786,13 @@ def _worker_peek(wid, text):
 _tap_queues: "dict[str, list]" = {}
 
 
-def _worker_tap_push(wid, delta):
+def _worker_tap_push(wid, kind, delta):
     qs = _tap_queues.get(wid)
     if not qs or not delta:
         return
     for q in list(qs):
         try:
-            q.put_nowait(delta)
+            q.put_nowait((kind, delta))   # (kind, text) — kind is "content" or "thinking"
         except Exception:
             pass   # listener full or gone — drop; never block the stream on a watcher
 
@@ -10021,6 +10025,9 @@ async def _pump_stream(response, resp, first_line, host, full, openai_format,
         if isinstance(m.get("content"), str):
             partial[0] += m["content"]
             _worker_peek(wid, m["content"])   # live content tap + last-token stamp
+        _th = m.get("thinking")
+        if isinstance(_th, str) and _th:
+            _worker_peek(wid, _th, kind="thinking")   # a thinking-loop straggler is otherwise invisible
         # Count tool-call argument text as progress too (partial[1]) — a drawing
         # streamed as draw_svg args is NOT content, so otherwise a mostly-complete
         # tool call looks like "0 chars" when the stream ends.
@@ -13909,12 +13916,13 @@ async def handle_worker_tap(request):
         # before its first token (the exact thing that blocks a bursty client's batch), not a pane
         # that's "still connecting".
         await ws.send_json({"wid": wid, "tail": w.get("peek") or "",
+                            "chars": w.get("peek_chars", 0), "think": w.get("peek_think", 0),
                             "last_token": w.get("last_token"), "done": bool(w.get("done")),
                             "phase": w.get("phase"),
                             "age": round(time.time() - w["started"], 1) if w.get("started") else None})
         while not ws.closed:
             try:
-                delta = await asyncio.wait_for(q.get(), timeout=20)
+                kind, delta = await asyncio.wait_for(q.get(), timeout=20)
             except asyncio.TimeoutError:
                 # quiet tick: tell the pane whether the worker finished (so it can close) —
                 # a finished-but-silent worker and a hung one look different to the viewer.
@@ -13924,7 +13932,7 @@ async def handle_worker_tap(request):
                     break
                 continue
             try:
-                await ws.send_json({"wid": wid, "delta": delta})
+                await ws.send_json({"wid": wid, "delta": delta, "kind": kind})
             except Exception:
                 break
     finally:
@@ -21476,6 +21484,9 @@ async def _run_chat_job(session, jid):
                         if (_fwd or {}).get("content"):
                             partial[0] += _fwd["content"]   # for skip-continuation
                             _worker_peek(job_wid, _fwd["content"])   # live content tap + last-token stamp
+                        _th = (_fwd or {}).get("thinking")
+                        if isinstance(_th, str) and _th:
+                            _worker_peek(job_wid, _th, kind="thinking")   # surface a thinking loop
                         if obj.get("done") or obj.get("eval_count") is not None:
                             # Capture the chunk that carries token stats for accounting.
                             # Two wrinkles this must survive:

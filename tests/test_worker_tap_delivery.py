@@ -21,8 +21,10 @@ def test_peek_pushes_each_delta_to_a_subscribed_listener():
     try:
         dyva._worker_peek(wid, "Hel")
         dyva._worker_peek(wid, "lo")
-        assert q.get_nowait() == "Hel"
-        assert q.get_nowait() == "lo"
+        dyva._worker_peek(wid, "mulling", kind="thinking")
+        assert q.get_nowait() == ("content", "Hel")      # (kind, text) tuples now
+        assert q.get_nowait() == ("content", "lo")
+        assert q.get_nowait() == ("thinking", "mulling")  # thinking is tapped too, tagged
     finally:
         dyva._tap_unsubscribe(wid, q)
         dyva._workers.pop(wid, None)
@@ -45,8 +47,8 @@ def test_two_listeners_both_receive():
     b = dyva._tap_subscribe(wid)
     try:
         dyva._worker_peek(wid, "chunk")
-        assert a.get_nowait() == "chunk"
-        assert b.get_nowait() == "chunk"
+        assert a.get_nowait() == ("content", "chunk")
+        assert b.get_nowait() == ("content", "chunk")
     finally:
         dyva._tap_unsubscribe(wid, a)
         dyva._tap_unsubscribe(wid, b)
