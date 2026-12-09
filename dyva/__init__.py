@@ -4670,6 +4670,21 @@ def _affinity_abandon_ctx(host):
     _affinity_derank_ctx(host)
 
 
+def _downvote_dropped_host(host, model=None):
+    """A user's connection dropped mid-stream — they stopped waiting on this host. Treat it as
+    a 👎, not a success: a temporary, expiring GLOBAL derank (add_rerank -1, exactly what the
+    thumbs-down button does) so OTHER requests also steer off a host that's burning people,
+    unpin its sticky, and bust THIS context's warm pin + context-derank so the next turn can't
+    snap straight back onto it. All soft and self-expiring — never a reputation write.
+    Best-effort: teardown must never raise out of here."""
+    with contextlib.suppress(Exception):
+        add_rerank(host, -1, RERANK_DOWN_SECS)
+    with contextlib.suppress(Exception):
+        clear_last(host)
+    with contextlib.suppress(Exception):
+        _affinity_abandon_ctx(host)
+
+
 def _affinity_deranked(crc, now=None):
     """Hosts currently sunk for `crc` (expired entries reaped; an emptied crc bucket is dropped so
     the store self-heals without a sweeper). Empty set when the context has no live deranks."""
@@ -7717,8 +7732,17 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
                     # fresh candidate meanwhile. Reuses the warming-retry park (a leased host is
                     # "not ready right now", same as a cold one).
                     _now = time.time()
-                    if not done.is_set() and _now + WARMING_RETRY <= _deadline:
-                        async with iter_lock:
+                    async with iter_lock:
+                        # Give back the permit this fresh take charged (_take_item did
+                        # _started += 1 at the hand-out): the lease belongs to ANOTHER request,
+                        # so NO socket was opened and this must not count against the
+                        # _started < _permit gate — the gate paces real CONTACTS. Without the
+                        # refund a front-run of leased hosts (N requests arriving at once all
+                        # holding the top boxes) drains the permit on pure misses, and the sweep
+                        # can't reach a free host until the wave cascade slowly widens _permit
+                        # past the whole wall — a handful of leases throttling 16k hosts.
+                        _started[0] = max(0, _started[0] - 1)
+                        if not done.is_set() and _now + WARMING_RETRY <= _deadline:
                             retry_q.append([_now + WARMING_RETRY, item])
                     continue          # try the next candidate meanwhile
                 _leased = True
@@ -10412,9 +10436,16 @@ async def _stream_chat_failover(request, session, model, servers, opayload,
             with contextlib.suppress(Exception):
                 await _write_terminal_done(response, full, openai_format)
             break
-        if status in ("done", "client"):
-            if status == "done":
-                _clear_empty_strikes(host, full)   # a real answer clears any transient-empty tally
+        if status == "done":
+            _clear_empty_strikes(host, full)   # a real answer clears any transient-empty tally
+            break
+        if status == "client":
+            # The user's connection dropped mid-stream — a completed answer returns "done", so
+            # "client" means they bailed BEFORE it finished: they weren't waiting on this host.
+            # The old code treated this exactly like "done" (recorded nothing), so the host kept
+            # its reputation and warm pin and the next turn snapped right back onto the slow/hung
+            # host that just lost them. Count it as a 👎 instead.
+            _downvote_dropped_host(host, full)
             break
         if status == "empty":
             # Finished cleanly but delivered NOTHING — the whole answer went into the
