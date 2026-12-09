@@ -2223,6 +2223,23 @@ async def broadcast_activity(host, model, status, message, duration=None, wid=No
             _activity_queues.remove(q)
 
 
+CHARS_PER_TOK = 4   # rough chars->tokens for estimating generation size from captured output
+
+
+def _reconcile_completion(host_c, gen_chars):
+    """Completion tokens for Stats, THINKING included. `host_c` is the host's reported completion
+    (Ollama's eval_count already counts thinking; many OpenAI-compatible hosts that stream
+    reasoning separately report content-only and drop it; a silent host reports nothing).
+    `gen_chars` is what we actually streamed this turn — content + thinking — from the per-worker
+    peek counters. Take the MAX of the two: never below what we measured (so excluded thinking is
+    restored), never a sum (so a host that already counts thinking isn't double-counted). No
+    capture (gen_chars 0, e.g. a buffered response) -> trust the host; neither known -> None."""
+    gen_est = round(gen_chars / CHARS_PER_TOK) if gen_chars else 0
+    if host_c is None:
+        return gen_est or None
+    return max(host_c, gen_est)
+
+
 def _usage_of(obj):
     """(prompt_tokens, completion_tokens) from a finished response, in either
     dialect: Ollama's prompt_eval_count/eval_count or OpenAI's usage.* — the
@@ -2296,18 +2313,25 @@ async def account_tokens(wid, host, model, obj, num_ctx):
     the worker, and emit one activity line — so a context-window overrun is
     visible instead of silent."""
     p, c = _usage_of(obj)
+    # What we actually streamed this turn (content + thinking chars), from the peek counters —
+    # the dialect-independent ground truth we use to restore thinking the host didn't count.
+    _w0 = _workers.get(wid) or {}
+    gen_chars = (_w0.get("peek_chars") or 0) + (_w0.get("peek_think") or 0)
     if p is None and c is None:
         # The host reported no usable token counts — common on OpenAI-dialect STREAMS
         # (vLLM / LM Studio / SGLang that don't emit a usage chunk, or emit it out of
         # band so the drain misses it). Without a fallback the whole request vanishes
         # from Stats — the "stats stopped recording" case when traffic lands on such a
         # host. Fall back to OUR prompt-token estimate (stashed on the worker at request
-        # time): input is the dominant cost and worth recording; completion is left 0
-        # rather than guessed. If we don't even have that, there's genuinely nothing.
-        p = (_workers.get(wid) or {}).get("prompt_est")
-        if not p:
+        # time); completion is filled from what we streamed (below), not left 0. If we have
+        # neither a prompt estimate nor any captured output, there's genuinely nothing.
+        p = _w0.get("prompt_est")
+        if not p and not gen_chars:
             return
-        c = 0
+        p = p or 0   # recording completion-from-capture even when the prompt is unknown
+    # Completion INCLUDING thinking: max(host's count, our measured size) — restores reasoning a
+    # content-only host dropped, never double-counts one (Ollama) that already has it.
+    c = _reconcile_completion(c, gen_chars) or 0
     # We only CONSTRAIN the window on the Ollama-native dialect (we send options.num_ctx
     # and the server head-truncates to it). On the OpenAI dialect we send NO num_ctx —
     # the host uses its own, often larger, window — so comparing the prompt to our auto
