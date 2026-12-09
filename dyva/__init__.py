@@ -8705,6 +8705,59 @@ def _snap_reasoning_effort(requested, body):
                                          -_REASONING_ORDER.index(s)))
 
 
+def _normalize_tool_schemas(tools):
+    """Coerce every outgoing function tool to the shape strict hosts demand: `parameters` an
+    object with a `properties` OBJECT. dyva forwards a client's tools AND injects its own, and a
+    bare `{"type":"object"}` (or a missing/invalid parameters, common from a client or a raw MCP
+    inputSchema) makes LM Studio's zod 400 ('invalid_type … parameters.properties') and llama.cpp
+    500 ('properties must be an object') — failing the WHOLE race on our malformed payload, not
+    the host's fault. Returns a new list; non-function entries pass through untouched."""
+    if not tools:
+        return tools
+    out = []
+    for t in tools:
+        if not isinstance(t, dict) or not isinstance(t.get("function"), dict):
+            out.append(t)
+            continue
+        fn = t["function"]
+        params = fn.get("parameters")
+        params = dict(params) if isinstance(params, dict) else {}
+        params.setdefault("type", "object")
+        if not isinstance(params.get("properties"), dict):
+            params["properties"] = {}
+        out.append(dict(t, function=dict(fn, parameters=params)))
+    return out
+
+
+def _short_err(status, body):
+    """A compact one-line feed message for a non-200 host response. Pulls the real text out of
+    the common error shapes — OpenAI `{error:{message}}`, a bare `{error: "<zod json array>"}`
+    (first entry's message + path), `{detail}` — strips HTML/whitespace otherwise, and caps it,
+    so a line reads `status 400: Required at 0.function.parameters.properties` instead of a
+    wrapped multi-line JSON blob."""
+    body = body or ""
+    msg = None
+    with contextlib.suppress(Exception):
+        j = json.loads(body)
+        if isinstance(j, dict):
+            e = j.get("error")
+            if isinstance(e, dict):
+                msg = e.get("message")
+            elif isinstance(e, str):
+                msg = e
+                with contextlib.suppress(Exception):
+                    arr = json.loads(e)              # LM Studio nests a zod array as a JSON string
+                    if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+                        path = ".".join(str(x) for x in (arr[0].get("path") or []))
+                        msg = (arr[0].get("message") or "invalid schema") + (f" at {path}" if path else "")
+            elif isinstance(j.get("detail"), str):
+                msg = j["detail"]
+    if not msg:
+        msg = re.sub(r"<[^>]+>", " ", body)          # not JSON (e.g. an nginx 502 HTML page)
+    msg = " ".join(str(msg).split())[:160]
+    return f"status {status}" + (f": {msg}" if msg else "")
+
+
 async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=None):
     """Send one chat request to a single host IN ITS OWN DIALECT, and return the
     open response. This is the primitive every chat send should go through — the
@@ -8739,6 +8792,11 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
                else "/v1/chat/completions") if attempt_oai else endpoint)
         p = {k: v for k, v in payload.items() if k not in _DYVA_INTERNAL}
         p["model"], p["stream"] = full, do_stream
+        if p.get("tools"):
+            # Strict hosts reject a tool whose parameters lack a `properties` object; normalize
+            # here (the one place every dialect/path funnels through) so one malformed client or
+            # MCP tool can't 400 the whole race on our payload.
+            p["tools"] = _normalize_tool_schemas(p["tools"])
         # Carry-forward continuation: a partial answer from a skipped/dropped host, shaped
         # per THIS host (prefill where supported, else the aside) — see _apply_continuation.
         _cont_prefill = False
@@ -9347,8 +9405,7 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
             resp = None
             # Surface the ACTUAL upstream error, not a bare status: the body is
             # what says "model not found", the OOM trace behind a 500, etc.
-            snippet = " ".join(body.split())[:200]
-            detail = f"status {code}" + (f": {snippet}" if snippet else "")
+            detail = _short_err(code, body)
             # Ollama answers 500 "...llm server loading model" while it pages the
             # weights into VRAM — the host is healthy, just cold. That is NOT a
             # failure: marking it bad would demote a good host for being warm-up
@@ -11195,7 +11252,7 @@ async def _quick_probe(session, host, full, model_in, tools=None, grade=True, tr
             pass
         with contextlib.suppress(Exception):
             await resp.release()
-        detail = f"status {resp.status}" + (f": {body}" if body else "")
+        detail = _short_err(resp.status, body)
         # The model can't tool-call ("does not support tools"). The REAL request path
         # records this and skips; the screening probe used to only read it as a benign
         # 400 and return inconclusive WITHOUT recording — so the pair stayed "unknown"
