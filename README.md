@@ -9,7 +9,7 @@
 
 ---
 
-## Dyva is Free AI
+## Dyva is Free Tokens
 ### There's a [demo server](https://9ol.es/11434).
 #### Read on. The docs are human written.
 
