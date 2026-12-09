@@ -9,7 +9,6 @@
 
 ---
 
-### Readmes are exhausting.
 ### Dyva is Free AI
 ### There's a [demo server](https://9ol.es/11434).
 #### $0.00 is a powerful number. Read on if you want, the docs are human written.
