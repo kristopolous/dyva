@@ -3451,6 +3451,66 @@ function connectWorkersWs(){
   };
 }
 connectWorkersWs();
+// ---- Worker content tap: a live `tail -f` of one worker's output -----------------------
+// One overlay, reused; isolated from the worker-list rebuilds so a peek survives snapshots.
+// The server pushes {tail} (backfill on connect) then {delta} per chunk; a ticker shows how
+// many seconds since the last token, which is the honest stall signal (the card's tps is the
+// host's historical rate, not a live measurement). Closing the overlay closes the socket.
+var _peekWs=null,_peekLast=0,_peekTick=null,_peekDone=false;
+function _peekEl(){
+  var ov=document.getElementById('workerPeek');
+  if(ov)return ov;
+  ov=document.createElement('div');ov.id='workerPeek';
+  ov.innerHTML='<div class="wp-head"><span class="wp-title" id="wpTitle"></span>'
+    +'<span class="wp-meta" id="wpMeta"></span>'
+    +'<button type="button" class="wp-close" id="wpClose">close</button></div>'
+    +'<pre class="wp-body" id="wpBody"></pre>';
+  document.body.appendChild(ov);
+  ov.querySelector('#wpClose').addEventListener('click',closeWorkerPeek);
+  return ov;
+}
+function _peekMeta(){
+  var m=document.getElementById('wpMeta');if(!m)return;
+  if(_peekDone){m.textContent='finished';m.className='wp-meta';return;}
+  if(!_peekLast){m.textContent='connecting…';m.className='wp-meta';return;}
+  var secs=(Date.now()-_peekLast)/1000;
+  m.textContent=secs<1?'live':(secs.toFixed(secs<10?1:0)+'s since last token');
+  m.className='wp-meta'+(secs>=10?' stall':'');   // 10s+ of silence mid-generation reads as stalled
+}
+function openWorkerPeek(wid,label){
+  var ov=_peekEl();
+  if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
+  _peekDone=false;_peekLast=0;
+  ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8);
+  ov.querySelector('#wpBody').textContent='';
+  ov.classList.add('open');_peekMeta();
+  if(_peekTick)clearInterval(_peekTick);
+  _peekTick=setInterval(_peekMeta,500);
+  var u=new URL('worker-tap?wid='+encodeURIComponent(wid),location.href);
+  u.protocol=(u.protocol==='https:')?'wss:':'ws:';
+  var ws;try{ws=new WebSocket(u.href);}catch(e){ov.querySelector('#wpMeta').textContent='tap unavailable';return;}
+  _peekWs=ws;
+  ws.onmessage=function(ev){
+    var d;try{d=JSON.parse(ev.data)}catch(e){return}
+    var body=document.getElementById('wpBody');if(!body)return;
+    var txt='';
+    if(typeof d.tail==='string')txt+=d.tail;
+    if(typeof d.delta==='string')txt+=d.delta;
+    if(txt){body.textContent+=txt;body.scrollTop=body.scrollHeight;_peekLast=Date.now();}
+    // backfill frame carries the server's own last-token epoch, so the "silence" clock is
+    // honest from the first paint even if no new delta has arrived since we connected.
+    else if(d.last_token&&!_peekLast)_peekLast=d.last_token*1000;
+    if(d.done)_peekDone=true;
+    _peekMeta();
+  };
+  ws.onerror=function(){try{ws.close()}catch(e){}};
+  ws.onclose=function(){if(_peekWs===ws){_peekWs=null;var m=document.getElementById('wpMeta');if(m&&!_peekDone){m.textContent='(stream closed)';m.className='wp-meta';}}};
+}
+function closeWorkerPeek(){
+  var ov=document.getElementById('workerPeek');if(ov)ov.classList.remove('open');
+  if(_peekTick){clearInterval(_peekTick);_peekTick=null;}
+  if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
+}
 // The snackbar is server-rendered visible (in the markup with class "show") so
 // it paints on first load without waiting for JS; here we only take it down.
 var snackbar=document.getElementById('snackbar');
