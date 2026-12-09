@@ -631,7 +631,11 @@ table.hd-model-kv td.hd-kv-k{color:var(--text-faint);white-space:nowrap}
 .wp-title{font-family:var(--font-mono);font-size:var(--fs-sm);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wp-meta{font-size:var(--fs-2xs);color:var(--text-dim);font-variant-numeric:tabular-nums;white-space:nowrap}
 .wp-meta.stall{color:var(--err-hover)}
-.wp-close{margin-left:auto;flex:0 0 auto;background:transparent;border:1px solid var(--border);color:var(--text-2);border-radius:var(--r-sm);padding:0 8px;cursor:pointer}
+.wp-actions{margin-left:auto;flex:0 0 auto;display:flex;gap:6px}
+.wp-actions .wp-btn{background:transparent;border:1px solid var(--border);color:var(--text-2);border-radius:var(--r-sm);padding:0 8px;cursor:pointer;font-size:var(--fs-xs)}
+.wp-actions .wp-btn:hover{background:var(--surface-hover);color:var(--text)}
+.wp-actions .wp-btn[disabled]{opacity:.6;cursor:default;font-style:italic}
+.wp-actions .wp-stop:hover{background:#a73d5d;border-color:#a73d5d;color:#fff}   /* kill = red */
 .wp-body{flex:1 1 auto;min-height:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:var(--fs-sm);line-height:var(--line-body);color:var(--text-2);background:var(--bg-inset);border-radius:var(--r-sm);padding:var(--sp-3)}
 .wp-body:empty::after{content:'waiting for output\2026';color:var(--text-faint)}
 .wk-tok{color:var(--text-dim);white-space:nowrap;flex:0 0 auto;font-variant-numeric:tabular-nums}
@@ -3456,18 +3460,33 @@ connectWorkersWs();
 // The server pushes {tail} (backfill on connect) then {delta} per chunk; a ticker shows how
 // many seconds since the last token, which is the honest stall signal (the card's tps is the
 // host's historical rate, not a live measurement). Closing the overlay closes the socket.
-var _peekWs=null,_peekLast=0,_peekTick=null,_peekDone=false,_peekSeen=false,_peekAge0=null,_peekAgeBase=0,_peekPhase='',_peekChars=0,_peekThink=0;
+var _peekWs=null,_peekLast=0,_peekTick=null,_peekDone=false,_peekSeen=false,_peekAge0=null,_peekAgeBase=0,_peekPhase='',_peekChars=0,_peekThink=0,_peekWid=null;
 function _peekEl(){
   var ov=document.getElementById('workerPeek');
   if(ov)return ov;
   ov=document.createElement('div');ov.id='workerPeek';
   ov.innerHTML='<div class="wp-head"><span class="wp-title" id="wpTitle"></span>'
     +'<span class="wp-meta" id="wpMeta"></span>'
-    +'<button type="button" class="wp-close" id="wpClose">close</button></div>'
+    +'<span class="wp-actions">'
+    +'<button type="button" class="wp-btn wp-skip" id="wpSkip" title="move this request to another host (keeps the connection; drops a partial tool call)">skip</button>'
+    +'<button type="button" class="wp-btn wp-stop" id="wpStop" title="kill this worker">stop</button>'
+    +'<button type="button" class="wp-btn" id="wpClose">close</button></span></div>'
     +'<pre class="wp-body" id="wpBody"></pre>';
   document.body.appendChild(ov);
   ov.querySelector('#wpClose').addEventListener('click',closeWorkerPeek);
+  ov.querySelector('#wpStop').addEventListener('click',function(){_peekAct('stop-worker','stopping…',this);});
+  ov.querySelector('#wpSkip').addEventListener('click',function(){_peekAct('skip-worker','skipping…',this);});
   return ov;
+}
+// Stop / Skip the worker currently in the pane — the same endpoints the worker-row buttons hit,
+// so you can kill a loop you're watching without hunting for its row. Stop ends it (the tap then
+// reports done); Skip fails it over to another host and the pane keeps tailing the same wid.
+function _peekAct(ep,busy,btn){
+  if(!_peekWid||btn.disabled)return;
+  var was=btn.textContent;btn.disabled=true;btn.textContent=busy;
+  fetch(ep+'?wid='+encodeURIComponent(_peekWid),{cache:'no-store'})
+    .then(function(r){if(!r.ok)throw 0;}).catch(function(){})
+    .then(function(){setTimeout(function(){btn.textContent=was;btn.disabled=false;},700);});
 }
 function _peekCounts(){
   // the whole diagnosis in one phrase: how much CONTENT vs THINKING has come through. A straggler
@@ -3503,7 +3522,7 @@ function _peekMeta(){
 function openWorkerPeek(wid,label){
   var ov=_peekEl();
   if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
-  _peekDone=false;_peekLast=0;_peekSeen=false;_peekAge0=null;_peekAgeBase=0;_peekPhase='';_peekChars=0;_peekThink=0;
+  _peekDone=false;_peekLast=0;_peekSeen=false;_peekAge0=null;_peekAgeBase=0;_peekPhase='';_peekChars=0;_peekThink=0;_peekWid=wid;
   ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8);
   ov.querySelector('#wpBody').textContent='';
   ov.classList.add('open');_peekMeta();
@@ -3541,6 +3560,7 @@ function closeWorkerPeek(){
   var ov=document.getElementById('workerPeek');if(ov)ov.classList.remove('open');
   if(_peekTick){clearInterval(_peekTick);_peekTick=null;}
   if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
+  _peekWid=null;
 }
 // The snackbar is server-rendered visible (in the markup with class "show") so
 // it paints on first load without waiting for JS; here we only take it down.
