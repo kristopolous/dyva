@@ -8836,6 +8836,7 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
     _think_dropped = False   # one-shot: retry a host once without `think` if it 400s
     _prefill_dropped = False  # one-shot: retry once as the aside shape if prefill 400s
     _reasoning_snapped = False  # one-shot: retry once with a supported reasoning_effort if it 400s
+    _think_conflict_fixed = False  # one-shot: retry once dropping reasoning_effort if it conflicts with no-think
     for attempt_oai in (oai, not oai):
         ep = (("/v1/completions" if endpoint == "/api/generate"
                else "/v1/chat/completions") if attempt_oai else endpoint)
@@ -8924,11 +8925,12 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
                      f"after {time.time()-_t0:.1f}s")
             raise
         log.info(f"[{rid}] resp {host}{ep} HTTP {resp.status} in {time.time()-_t0:.1f}s")
-        # Read a 400 body once, up front, so the capability-mismatch retries below can match on
+        # Read an error body once, up front, so the capability-mismatch retries below can match on
         # it. An error is never a stream, and aiohttp caches the read, so the later peek still
-        # sees it — no drain, no re-fetch.
+        # sees it — no drain, no re-fetch. 500s included: the thinking-settings conflict (our
+        # no-think stack vs a cross-validating template) comes back as a 500, not a 400.
         _err_body = ""
-        if resp.status == 400:
+        if resp.status >= 400:
             with contextlib.suppress(Exception):
                 _err_body = await resp.text()
         # A model that doesn't support the `think` field 400s ("... does not support
@@ -8995,6 +8997,27 @@ async def _send_chat(session, host, full, payload, endpoint, do_stream, timeout=
                          f"after {time.time()-_t0:.1f}s")
                 raise
             log.info(f"[{rid}] resp {host}{ep} HTTP {resp.status} in {time.time()-_t0:.1f}s (reasoning_effort)")
+        # Our no-think stack sets BOTH reasoning_effort (OpenAI/LiteLLM lever) AND
+        # enable_thinking=false (vLLM/SGLang/llama.cpp lever) — fine on a host that ignores the one
+        # it doesn't know, but a chat template that cross-validates both raises ("Conflicting
+        # thinking settings: enable_thinking=false with reasoning_effort=..."), as a 400 or 500.
+        # enable_thinking=false is the authoritative no-think signal, so drop the contradictory
+        # reasoning_effort and retry this same host ONCE (like the think/prefill/level mismatches).
+        elif (resp.status in (400, 500) and not _think_conflict_fixed and p.get("reasoning_effort")
+              and "enable_thinking" in _err_body and "reasoning_effort" in _err_body):
+            _think_conflict_fixed = True
+            with contextlib.suppress(Exception):
+                await resp.release()
+            p = {k: v for k, v in p.items() if k != "reasoning_effort"}
+            log.info(f"[{rid}] {host}{ep} {resp.status} thinking-settings conflict — retrying without reasoning_effort")
+            _t0 = time.time()
+            try:
+                resp = await _post_follow(session, f"{host}{ep}", json=p, timeout=_mk_to(p))
+            except Exception as e:
+                log.info(f"[{rid}] err {host}{ep} {(' '.join(str(e).split())[:160] or type(e).__name__)} "
+                         f"after {time.time()-_t0:.1f}s")
+                raise
+            log.info(f"[{rid}] resp {host}{ep} HTTP {resp.status} in {time.time()-_t0:.1f}s (think-conflict)")
         # Decide: hand this response back, or fall over to the OTHER dialect. A wrong-DIALECT
         # miss ("this endpoint isn't served here") is detected from the BODY, not just the
         # status — some OpenAI gateways answer /api/chat with "Unexpected endpoint or method"

@@ -118,6 +118,28 @@ def test_400_retry_is_one_shot(monkeypatch):
     assert resp is not None and resp.status == 400
 
 
+# ---- thinking-settings conflict (our no-think stack vs a cross-validating template) --------
+
+_CONFLICT = ('{"error":{"code":500,"message":"Conflicting thinking settings: '
+             'enable_thinking=false with reasoning_effort=low.","type":"server_error"}}')
+
+
+def test_500_thinking_conflict_drops_reasoning_effort_and_retries(monkeypatch):
+    ok = '{"message":{"content":"ok"},"done":true}'
+    sess, (resp, _oai, _ep, why) = _run(monkeypatch, [_Resp(500, _CONFLICT), _Resp(200, ok)])
+    assert len(sess.posted) == 2                               # one retry on the same host
+    assert sess.posted[0].get("reasoning_effort") == "medium"  # first try sent it
+    assert "reasoning_effort" not in sess.posted[1]            # retry dropped the conflicting field
+    assert resp is not None and resp.status == 200 and why is None
+
+
+def test_thinking_conflict_retry_is_one_shot(monkeypatch):
+    # conflicts again after dropping it -> genuine error, handed back, no loop.
+    sess, (resp, _oai, _ep, _why) = _run(monkeypatch, [_Resp(500, _CONFLICT), _Resp(500, _CONFLICT)])
+    assert len(sess.posted) == 2
+    assert resp is not None and resp.status == 500
+
+
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-v"]))
