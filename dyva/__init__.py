@@ -1741,11 +1741,70 @@ def _worker_snapshot():
             "num_ctx": w.get("num_ctx"),
             "want_ctx": w.get("want_ctx"),   # the window we INTEND to send (known before any host answers)
             "truncated": w.get("truncated"),
+            # Live liveness: seconds since the last token actually arrived (None = none yet).
+            # A climbing value on a still-"generating" worker is the real stall signal — unlike
+            # the card's tps, which is the host's historical rate, not a live measurement.
+            "last_token": (round(now - w["last_token"], 1) if w.get("last_token") else None),
+            "peeking": bool(_tap_queues.get(w["wid"])),   # someone has the content tap open
         })
     # live first, oldest at the top (as before); finished after, most recent
     # first, so a just-completed job settles directly under the running ones
     out.sort(key=lambda w: (w["done"], w["started"] if not w["done"] else -w["started"]))
     return out
+
+
+# How many chars of recent streamed output to keep per worker for the live "is it actually
+# streaming?" peek. A tail, not the whole answer — enough to read that tokens are moving.
+PEEK_TAIL_MAX = 600
+
+
+def _worker_peek(wid, text):
+    """Append streamed content to a worker's bounded recent-output tail and stamp the last-token
+    time, so the Workers view can SHOW what's coming through: a growing tail (and a near-zero
+    last-token age) means live, a frozen tail with a climbing age means stalled. Best-effort and
+    bounded — it holds at most PEEK_TAIL_MAX chars and never raises into the stream path."""
+    if not wid or not text:
+        return
+    w = _workers.get(wid)
+    if w is not None:
+        t = (w.get("peek") or "") + text
+        w["peek"] = t[-PEEK_TAIL_MAX:] if len(t) > PEEK_TAIL_MAX else t
+        w["last_token"] = time.time()
+    _worker_tap_push(wid, text)
+
+
+# Content TAP: live `tail -f` of one worker's output. A listener (the dashboard's peek pane)
+# subscribes by wid; the stream capture points push each delta here and it's forwarded to that
+# worker's listener queues. Single event-loop thread, so no lock — subscribe/unsubscribe and
+# put_nowait never await mid-operation. Bounded per listener; a slow/full listener drops deltas
+# rather than ever blocking the generation path. The stored `peek` tail (above) is the backfill
+# a listener receives on connect so the pane shows recent content immediately, not a blank box.
+_tap_queues: "dict[str, list]" = {}
+
+
+def _worker_tap_push(wid, delta):
+    qs = _tap_queues.get(wid)
+    if not qs or not delta:
+        return
+    for q in list(qs):
+        try:
+            q.put_nowait(delta)
+        except Exception:
+            pass   # listener full or gone — drop; never block the stream on a watcher
+
+
+def _tap_subscribe(wid):
+    q = asyncio.Queue(maxsize=512)
+    _tap_queues.setdefault(wid, []).append(q)
+    return q
+
+
+def _tap_unsubscribe(wid, q):
+    qs = _tap_queues.get(wid)
+    if qs and q in qs:
+        qs.remove(q)
+        if not qs:
+            _tap_queues.pop(wid, None)
 
 
 def _conn_count():
@@ -9843,6 +9902,7 @@ async def _pump_stream(response, resp, first_line, host, full, openai_format,
         m = (obj or {}).get("message") or {}
         if isinstance(m.get("content"), str):
             partial[0] += m["content"]
+            _worker_peek(wid, m["content"])   # live content tap + last-token stamp
         # Count tool-call argument text as progress too (partial[1]) — a drawing
         # streamed as draw_svg args is NOT content, so otherwise a mostly-complete
         # tool call looks like "0 chars" when the stream ends.
@@ -13642,7 +13702,7 @@ class QuietAccessLogger(web_log.AccessLogger):
     would otherwise bury the log in identical lines.
     """
 
-    QUIET_PATHS = ("/workers-now", "/workers-ws", "/workers")
+    QUIET_PATHS = ("/workers-now", "/workers-ws", "/workers", "/worker-tap")
 
     def log(self, request, response, time):
         if request.path in self.QUIET_PATHS:
@@ -13696,6 +13756,56 @@ async def handle_workers_ws(request):
                 break
     finally:
         await _remove_worker_listener(q)
+    return ws
+
+
+async def handle_worker_tap(request):
+    """
+    Live content tap for ONE worker (WebSocket)
+    ---
+    tags: [Monitoring]
+    summary: Stream the assistant text a single worker is producing, to tell stalled from slow
+    description: >
+      Opens a `tail -f` on one worker's output. On connect it sends the recent tail (backfill)
+      so the pane isn't blank, then pushes each new content delta as it streams. A pane that
+      keeps receiving deltas is live; one that goes quiet (and whose last-token age climbs) is
+      stalled — the honest signal the worker card's historical tps can't give.
+    parameters:
+      - in: query
+        name: wid
+        schema: {type: string}
+        required: true
+        description: Worker id to watch
+    responses:
+      '101':
+        description: Upgraded WebSocket pushing {tail|delta|done} frames for this worker
+    """
+    wid = request.query.get("wid", "")
+    ws = web.WebSocketResponse(heartbeat=25)
+    await ws.prepare(request)
+    q = _tap_subscribe(wid)
+    try:
+        w = _workers.get(wid) or {}
+        # backfill: the recent tail + liveness, so the viewer sees context on open
+        await ws.send_json({"wid": wid, "tail": w.get("peek") or "",
+                            "last_token": w.get("last_token"), "done": bool(w.get("done"))})
+        while not ws.closed:
+            try:
+                delta = await asyncio.wait_for(q.get(), timeout=20)
+            except asyncio.TimeoutError:
+                # quiet tick: tell the pane whether the worker finished (so it can close) —
+                # a finished-but-silent worker and a hung one look different to the viewer.
+                if (_workers.get(wid) or {}).get("done"):
+                    with contextlib.suppress(Exception):
+                        await ws.send_json({"wid": wid, "done": True})
+                    break
+                continue
+            try:
+                await ws.send_json({"wid": wid, "delta": delta})
+            except Exception:
+                break
+    finally:
+        _tap_unsubscribe(wid, q)
     return ws
 
 
@@ -21242,6 +21352,7 @@ async def _run_chat_job(session, jid):
                             round_tcs.extend(tcs)
                         if (_fwd or {}).get("content"):
                             partial[0] += _fwd["content"]   # for skip-continuation
+                            _worker_peek(job_wid, _fwd["content"])   # live content tap + last-token stamp
                         if obj.get("done") or obj.get("eval_count") is not None:
                             # Capture the chunk that carries token stats for accounting.
                             # Two wrinkles this must survive:
@@ -25611,7 +25722,7 @@ async def _loop_lag_watchdog(thresh=2.0, period=0.5):
 # Paths that are the MACHINE API, not the human web UI — exempt from "hide dyva" so a
 # non-browser API client (curl against /v1, an app hitting /api) keeps working while the
 # dashboard is hidden. Matched against the path with any --base prefix already stripped.
-_HIDE_API_PREFIXES = ("/v1/", "/v1", "/api/", "/api", "/workers-ws", "/comfyui/")
+_HIDE_API_PREFIXES = ("/v1/", "/v1", "/api/", "/api", "/workers-ws", "/worker-tap", "/comfyui/")
 
 
 def _looks_like_browser(ua):
@@ -25788,6 +25899,7 @@ def make_app():
     swagger.add_get("/workers", handle_workers)
     swagger.add_get("/workers-now", handle_workers_now)
     app.router.add_get("/workers-ws", handle_workers_ws)
+    app.router.add_get("/worker-tap", handle_worker_tap)
     swagger.add_get("/stop-worker", handle_stop_worker)
     swagger.add_get("/skip-worker", handle_skip_worker)
     swagger.add_get("/flag-worker", handle_flag_worker)

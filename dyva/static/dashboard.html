@@ -624,6 +624,16 @@ table.hd-model-kv td.hd-kv-k{color:var(--text-faint);white-space:nowrap}
 .worker-host-link{color:inherit;text-decoration:none;cursor:pointer}
 .worker-host-link:hover{color:var(--text-2);text-decoration:underline}
 .worker-rmodel{color:var(--text-2)}
+/* Worker content-tap overlay: a live tail of one worker's output, to tell stalled from slow. */
+#workerPeek{display:none;position:fixed;inset:auto 0 0 0;z-index:160;background:var(--surface);border-top:1px solid var(--border-strong);box-shadow:var(--shadow-pop);max-height:min(55vh,440px);flex-direction:column;padding:var(--sp-3) max(16px,env(safe-area-inset-left,0px)) max(12px,env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-right,0px))}
+#workerPeek.open{display:flex}
+.wp-head{display:flex;align-items:baseline;gap:var(--sp-3);margin-bottom:var(--sp-2);flex:0 0 auto}
+.wp-title{font-family:var(--font-mono);font-size:var(--fs-sm);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wp-meta{font-size:var(--fs-2xs);color:var(--text-dim);font-variant-numeric:tabular-nums;white-space:nowrap}
+.wp-meta.stall{color:var(--err-hover)}
+.wp-close{margin-left:auto;flex:0 0 auto;background:transparent;border:1px solid var(--border);color:var(--text-2);border-radius:var(--r-sm);padding:0 8px;cursor:pointer}
+.wp-body{flex:1 1 auto;min-height:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:var(--fs-sm);line-height:var(--line-body);color:var(--text-2);background:var(--bg-inset);border-radius:var(--r-sm);padding:var(--sp-3)}
+.wp-body:empty::after{content:'waiting for output\2026';color:var(--text-faint)}
 .wk-tok{color:var(--text-dim);white-space:nowrap;flex:0 0 auto;font-variant-numeric:tabular-nums}
 .wk-tok.trunc{color:var(--err-hover)}
 .wk-tok.wk-want{color:var(--text-faint);font-style:italic}   /* intended ctx while still resolving */
@@ -3131,7 +3141,7 @@ function renderWorkers(workers){
   // excluded from the signature because it ticks on every snapshot for a live
   // worker — the 100ms ticker already animates the live timers in place, so a
   // job merely running (only age moving) must not force a rebuild.
-  var sig=JSON.stringify(arr,function(k,v){return k==='age'?undefined:v});
+  var sig=JSON.stringify(arr,function(k,v){return (k==='age'||k==='last_token')?undefined:v});
   if(sig===_workersSig)return;
   _workersSig=sig;
   _lastWorkers=arr;
@@ -3229,6 +3239,16 @@ function renderWorkers(workers){
         });
       });
       sub.appendChild(skip);
+      // Peek: open a live tap on this worker's output — tells a real stall (pane frozen,
+      // "Ns since last token" climbing) from slow generation, which the card's historical
+      // tps can't. Only meaningful once a host is committed and producing.
+      if(w.host){
+        var peek=document.createElement('button');peek.type='button';peek.className='worker-stop';
+        peek.textContent='peek';
+        peek.title='watch the text this worker is streaming right now';
+        peek.addEventListener('click',function(){openWorkerPeek(w.wid,w.rmodel||w.model);});
+        sub.appendChild(peek);
+      }
     }
     var where=w.host?String(w.host).replace(/^https?:\/\//,''):'';
     var rm=w.rmodel?String(w.rmodel).replace(/\\/g,'/').split('/').pop():'';
