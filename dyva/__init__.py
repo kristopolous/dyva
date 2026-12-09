@@ -8967,6 +8967,18 @@ class _LazyTierCandidates:
                                  [m for m in ms if not self._fit(h, m)])
 
 
+def _lead_is_warm(servers, warm):
+    """Is the race's lead candidate a WARM host — the only case where a solo hedge head-start
+    pays off? Warm means its KV cache already has this model/context resident (it's in the
+    banker's warm set, and not sunk to BAD), or it's the sticky/affinity-PINNED tier. On a new
+    connection there is no warm host, so the lead is just top-by-reputation; hedging on it only
+    burns the hedge window before fanning out — so the caller fans out immediately instead."""
+    if not servers:
+        return False
+    prio, host = servers[0][0], servers[0][1]
+    return (host in warm and prio < TIER_BAD) or prio in (TIER_PREFER, TIER_LAST)
+
+
 async def _race_servers(session, model, servers, payload, do_stream, endpoint="/api/chat", remote=None, caps=None, job_wid=None, hedge_delay=0):
     # Mid-tool-loop continuations pin to the warm host: give it the whole round
     # before racing the pool (failover still fires instantly on a real failure).
@@ -9501,10 +9513,19 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
                 _w["req_caps"] = sorted(caps)
             if (payload or {}).get("tools"):
                 _w["tools_offered"] = True
+    # Hedge only when the lead candidate is actually warm. A new connection has no warm host,
+    # so the lead is just top-by-reputation; on a busy system it's occupied, and the solo
+    # head-start sits out the whole hedge timeout producing nothing before fanning out — pure
+    # latency on every new request. No warm lead -> fan out immediately. (Tool continuations
+    # keep their hedge: hedge_delay == CONTINUATION_HEDGE, and the host that just answered IS
+    # the warm host — _lead_is_warm would also see it, but the guard is explicit for safety.)
+    _eff_hedge = hedge_delay
+    if hedge_delay and hedge_delay < CONTINUATION_HEDGE and not _lead_is_warm(servers, _warm):
+        _eff_hedge = 0
     result, stopped, _tried, _tally = await _race_hosts(
         servers, attempt, model, job_wid=job_wid, host_of=lambda it: it[1],
         key_of=lambda it: it[2][0],   # reputation keyed by the RESOLVED model (ms[0]), not the query
-        hedge_delay=hedge_delay, banker_key=model, fav=_fav, stretch=_race_stretch(payload))
+        hedge_delay=_eff_hedge, banker_key=model, fav=_fav, stretch=_race_stretch(payload))
     return result, errors, stopped
 
 
