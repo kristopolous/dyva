@@ -14,6 +14,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Cousine:ital,wght@0,400;0,700;1,400;1,700&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
 <link id="hljsDark" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
 <link id="hljsLight" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css" disabled>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
@@ -596,6 +597,9 @@ table.hd-model-kv td.hd-kv-k{color:var(--text-faint);white-space:nowrap}
 .htab.active{color:var(--text);background:var(--surface);border-bottom-color:var(--border-accent)}
 .htab-count{background:var(--accent-bg);color:var(--text-3);border-radius:var(--r-lg);padding:1px var(--sp-2);font-size:var(--fs-2xs);font-family:var(--font-mono);min-width:1.4em;text-align:center;line-height:1.4}
 .htab.active .htab-count{background:var(--accent-bg-active);color:var(--text-2)}
+/* Bootstrap-icon tab glyphs inherit the tab's `color`, so they track the muted/hover/
+   active states for free (an emoji can't); just nudge the size up from the tab text. */
+.htab .bi{font-size:16px;line-height:1}
 .more{font-size:var(--fs-sm);color:var(--text-faint);margin-top:var(--sp-2)}
 .worker-card{display:flex;align-items:stretch;gap:var(--sp-2);justify-content:space-between;padding:var(--sp-2) var(--sp-3);border:1px solid var(--border);border-radius:var(--r-lg);margin-bottom:var(--sp-2)}
 .worker-body{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
@@ -1487,8 +1491,8 @@ body.dragging-image .hist-item{cursor:grabbing}
 <h2 id="modelsHead" title="Tap to collapse / expand">Models</h2>
 <div class="card-inner">
 <div class="host-tabs">
-<button type="button" class="htab active" data-mpane="text" title="Text models">📖<span class="htab-count" id="cnt-mtext"></span></button>
-<button type="button" class="htab" data-mpane="image" title="Image models">🖼️<span class="htab-count" id="cnt-mimage"></span></button>
+<button type="button" class="htab active" data-mpane="text" title="Text models"><i class="bi bi-chat-text" aria-hidden="true"></i><span class="htab-count" id="cnt-mtext"></span></button>
+<button type="button" class="htab" data-mpane="image" title="Image models"><i class="bi bi-palette" aria-hidden="true"></i><span class="htab-count" id="cnt-mimage"></span></button>
 </div>
 <div class="filter-row">
 <span class="mf-wrap">
@@ -1523,7 +1527,7 @@ body.dragging-image .hist-item{cursor:grabbing}
 <h2>Hosts</h2>
 <div class="card-inner">
 <div class="host-tabs">
-<button type="button" class="htab active" data-pane="workers" title="Workers">🛠️<span class="htab-count" id="cnt-workers">0</span></button></div>
+<button type="button" class="htab active" data-pane="workers" title="Workers"><i class="bi bi-wrench-adjustable" aria-hidden="true"></i><span class="htab-count" id="cnt-workers">0</span></button></div>
 <div class="filter-row">
 <input type="text" id="hostLookup" placeholder="look up a host — IP or host:port, then Enter" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" title="Type a host address (full ip:port, or just an IP) and press Enter to open its host card. A partial that matches several hosts shows a pick-list. While the Workers tab is open, typing also filters the worker rows live." oninput="applyWorkerFilter()" onkeydown="if(event.key==='Enter'&&this.value.trim()){event.preventDefault();hostLookup(this.value);}">
 </div>
@@ -10072,7 +10076,7 @@ function loadImgHistory(){
       });
       item.addEventListener('dragend',function(){document.body.classList.remove('dragging-image')});
       var im=document.createElement('img');
-      im.src='sdapi/v1/images/thumb/'+encodeURIComponent(e.file.replace(/\.png$/i,''))+'.webp';
+      im.src='sdapi/v1/images/thumb/'+encodeURIComponent(e.file)+'.webp';
       im.loading='lazy';
       im.draggable=false;   // let the card own the drag, not the <img>
       var bits=[e.prompt];

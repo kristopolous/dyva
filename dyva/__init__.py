@@ -357,6 +357,19 @@ JOBS_DB = os.path.join(CACHE_DIR, "jobs.db")
 RERANKER_DB = os.path.join(CACHE_DIR, "reranker.db")
 _reranker_db = None
 IMG_HISTORY_MAX = 1000
+# The image store holds generated PNGs AND pictures the `web` tool pulled down
+# (_web_save_image keeps the source's real extension), so every handler that serves,
+# thumbnails or deletes a stored image accepts any of these — not just `.png`, which
+# left web-saved .webp/.jpg images with broken thumbnails and no way to delete them.
+_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+_IMG_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}
+
+
+def _is_image_name(name):
+    return bool(name) and name.lower().endswith(_IMG_EXTS)
+
+
 CAP_REFRESH_TTL = 3600
 _last_cache = None
 _knowns_cache = None
@@ -8131,15 +8144,17 @@ def _inline_local_image(url):
     image"). Returns the data URL, or None if it isn't a local image we can read."""
     if not isinstance(url, str):
         return None
-    m = re.search(r"(?:^|/)sdapi/v1/images/([^/?#]+\.png)(?:[?#]|$)", url)
-    if not m:
+    m = re.search(r"(?:^|/)sdapi/v1/images/([^/?#]+)(?:[?#]|$)", url)
+    if not m or not _is_image_name(m.group(1)):
         return None
-    path = os.path.join(IMG_DIR, os.path.basename(m.group(1)))
+    name = os.path.basename(m.group(1))
+    path = os.path.join(IMG_DIR, name)
     if not os.path.isfile(path):
         return None
+    mime = _IMG_MIME.get(os.path.splitext(name)[1].lower(), "image/png")
     try:
         with open(path, "rb") as f:
-            return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+            return f"data:{mime};base64," + base64.b64encode(f.read()).decode()
     except OSError:
         return None
 
@@ -15366,16 +15381,18 @@ def _make_thumb(name):
 async def handle_image_file(request):
     name = os.path.basename(request.match_info["name"])
     path = os.path.join(IMG_DIR, name)
-    if not name.endswith(".png") or not os.path.isfile(path):
+    if not _is_image_name(name) or not os.path.isfile(path):
         return web.json_response({"error": "not found"}, status=404)
     return web.FileResponse(path)
 
 
 async def handle_image_thumb(request):
-    # /sdapi/v1/images/thumb/{name}.webp  ->  72x72 webp of {name}.png
+    # /sdapi/v1/images/thumb/{file}.webp  ->  72x72 webp of the stored {file}. The frontend
+    # appends `.webp` to the ORIGINAL filename (extension and all), so stripping one trailing
+    # `.webp` recovers it — `gen.png.webp`->`gen.png`, `sq.webp.webp`->`sq.webp` — instead of
+    # the old assume-`.png`, which 404'd every web-saved .webp/.jpg thumbnail.
     thumb = os.path.basename(request.match_info["name"])
-    base = re.sub(r"\.webp$", "", thumb)
-    name = base + ".png"
+    name = re.sub(r"\.webp$", "", thumb)
     dst = await asyncio.get_event_loop().run_in_executor(None, _make_thumb, name)
     if dst:
         return web.FileResponse(dst)
@@ -15403,7 +15420,7 @@ async def handle_image_delete(request):
         description: Deletion result
     """
     name = os.path.basename(request.query.get("name", ""))
-    if not name.endswith(".png"):
+    if not _is_image_name(name):
         return web.json_response({"error": "bad name"}, status=400)
     try:
         os.remove(os.path.join(IMG_DIR, name))
