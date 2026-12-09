@@ -3456,7 +3456,7 @@ connectWorkersWs();
 // The server pushes {tail} (backfill on connect) then {delta} per chunk; a ticker shows how
 // many seconds since the last token, which is the honest stall signal (the card's tps is the
 // host's historical rate, not a live measurement). Closing the overlay closes the socket.
-var _peekWs=null,_peekLast=0,_peekTick=null,_peekDone=false;
+var _peekWs=null,_peekLast=0,_peekTick=null,_peekDone=false,_peekSeen=false,_peekAge0=null,_peekAgeBase=0,_peekPhase='';
 function _peekEl(){
   var ov=document.getElementById('workerPeek');
   if(ov)return ov;
@@ -3472,15 +3472,28 @@ function _peekEl(){
 function _peekMeta(){
   var m=document.getElementById('wpMeta');if(!m)return;
   if(_peekDone){m.textContent='finished';m.className='wp-meta';return;}
-  if(!_peekLast){m.textContent='connecting…';m.className='wp-meta';return;}
-  var secs=(Date.now()-_peekLast)/1000;
-  m.textContent=secs<1?'live':(secs.toFixed(secs<10?1:0)+'s since last token');
-  m.className='wp-meta'+(secs>=10?' stall':'');   // 10s+ of silence mid-generation reads as stalled
+  if(_peekLast){
+    var secs=(Date.now()-_peekLast)/1000;
+    m.textContent=secs<1?'live':(secs.toFixed(secs<10?1:0)+'s since last token');
+    m.className='wp-meta'+(secs>=10?' stall':'');   // 10s+ of silence mid-generation reads as stalled
+    return;
+  }
+  if(_peekSeen){
+    // Connected, the host is committed, but NOT ONE token has arrived — the straggler case that
+    // blocks saseo's batch. Show how long it's been committed so a 10-minute silent box is
+    // unmistakable (red), never disguised as "connecting".
+    var age=(_peekAge0!=null)?(_peekAge0+(Date.now()-_peekAgeBase)/1000):null;
+    var a=(age!=null)?' · '+Math.round(age)+'s':'';
+    m.textContent=(_peekPhase?_peekPhase+' · ':'')+'0 tokens'+a;
+    m.className='wp-meta'+((age!=null&&age>=10)?' stall':'');
+    return;
+  }
+  m.textContent='connecting…';m.className='wp-meta';
 }
 function openWorkerPeek(wid,label){
   var ov=_peekEl();
   if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
-  _peekDone=false;_peekLast=0;
+  _peekDone=false;_peekLast=0;_peekSeen=false;_peekAge0=null;_peekAgeBase=0;_peekPhase='';
   ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8);
   ov.querySelector('#wpBody').textContent='';
   ov.classList.add('open');_peekMeta();
@@ -3492,6 +3505,9 @@ function openWorkerPeek(wid,label){
   _peekWs=ws;
   ws.onmessage=function(ev){
     var d;try{d=JSON.parse(ev.data)}catch(e){return}
+    _peekSeen=true;                                   // a frame arrived => the tap IS connected
+    if(typeof d.age==='number'){_peekAge0=d.age;_peekAgeBase=Date.now();}
+    if(typeof d.phase==='string')_peekPhase=d.phase||'';
     var body=document.getElementById('wpBody');if(!body)return;
     var txt='';
     if(typeof d.tail==='string')txt+=d.tail;

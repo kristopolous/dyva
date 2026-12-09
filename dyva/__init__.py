@@ -9112,6 +9112,30 @@ class _LazyTierCandidates:
                                  [m for m in ms if not self._fit(h, m)])
 
 
+CONNECT_FAIL_MEMO_SECS = 30   # bridge a burst until the durable DB unreachable-cooldown applies
+_connect_fail_memo: "dict[str, float]" = {}   # {host: monotonic_expire} — socket just found dead
+
+
+def _note_connect_fail(host):
+    """One race found this host's socket dead. Remember it briefly so the OTHER races in the same
+    burst (a bursty client's Promise.all fan-out) skip it on sight instead of each re-probing the
+    same corpse before the per-request candidate snapshots pick up the durable cooldown."""
+    if host:
+        _connect_fail_memo[host] = time.monotonic() + CONNECT_FAIL_MEMO_SECS
+
+
+def _recently_unreachable(host):
+    """True iff a connect to `host` failed within the last CONNECT_FAIL_MEMO_SECS. Expired entries
+    are reaped on read (the memo stays tiny — only hosts probed-and-dead this burst)."""
+    exp = _connect_fail_memo.get(host)
+    if exp is None:
+        return False
+    if exp <= time.monotonic():
+        _connect_fail_memo.pop(host, None)
+        return False
+    return True
+
+
 def _lead_is_warm(servers, warm):
     """Is the race's lead candidate a WARM host — the only case where a solo hedge head-start
     pays off? Warm means its KV cache already has this model/context resident (it's in the
@@ -9271,10 +9295,19 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
         # last-used / known-good hosts go straight to the request;
         # untested ones get probed first, caps refreshed only if needed
         trusted = prio < 0
-        if not trusted and not await probe_host(session, host):
-            await broadcast_activity(host, model, "failed",
-                f"unreachable: {host}", wid=wid)
-            return unreachable_host("probe failed")
+        if not trusted:
+            # Burst dedup: if a peer race JUST found this socket dead, skip without re-probing.
+            # A bursty client throws a wall of concurrent races whose candidate lists were all
+            # snapshotted before the first unreachable mark landed, so without this they each
+            # re-probe the same corpse (the fail_conn=46 flood). Soft skip — no extra penalty,
+            # the first failure already recorded the durable mark.
+            if _recently_unreachable(host):
+                return skip("recently unreachable (connect failed moments ago)")
+            if not await probe_host(session, host):
+                _note_connect_fail(host)
+                await broadcast_activity(host, model, "failed",
+                    f"unreachable: {host}", wid=wid)
+                return unreachable_host("probe failed")
         if not trusted and caps and caps != {"completion"}:
             await refresh_host_caps(session, host)
 
@@ -13871,9 +13904,14 @@ async def handle_worker_tap(request):
     q = _tap_subscribe(wid)
     try:
         w = _workers.get(wid) or {}
-        # backfill: the recent tail + liveness, so the viewer sees context on open
+        # backfill: the recent tail + liveness + how long it's been committed, so the viewer sees
+        # the truth on open — a worker with an empty tail AND a large age is a straggler hung
+        # before its first token (the exact thing that blocks a bursty client's batch), not a pane
+        # that's "still connecting".
         await ws.send_json({"wid": wid, "tail": w.get("peek") or "",
-                            "last_token": w.get("last_token"), "done": bool(w.get("done"))})
+                            "last_token": w.get("last_token"), "done": bool(w.get("done")),
+                            "phase": w.get("phase"),
+                            "age": round(time.time() - w["started"], 1) if w.get("started") else None})
         while not ws.closed:
             try:
                 delta = await asyncio.wait_for(q.get(), timeout=20)
