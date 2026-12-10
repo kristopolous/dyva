@@ -18,7 +18,7 @@ Base URL: https://9ol.es/11434
 Model: qwen3.8
 ```
 
-Don't make me pull it...
+(Don't make me pull it...)
 
 #### Read on. The docs are human written.
 
