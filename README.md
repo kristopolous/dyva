@@ -11,6 +11,13 @@
 
 ## Dyva is Free Tokens
 ### There's a [demo server](https://9ol.es/11434). You can connect it to hermes, pi, whatever you want. No API key, signup, or  install needed.
+
+Just do this:
+```
+Base URL: https://9ol.es/11434
+Model: qwen3.8
+```
+
 #### Read on. The docs are human written.
 
 https://github.com/user-attachments/assets/9417c9fc-2e13-4844-9b17-5fc4cdbefcee
