@@ -174,9 +174,8 @@ def test_find_servers_skips_attested_honeypot(db, monkeypatch):
     _pool(monkeypatch, ("http://trap:11434", "qwen3.8:27b"))
     dyva._gossiper_apply([{"host": "http://trap:11434", "model": "", "smoke": "honeypot",
                            "client_ts": "t", "src_ip": "9.9.9.9"}], "chan")
-    res = dyva.find_servers("qwen3.8")
-    prio = {h: p for p, h, _m in res}
-    assert prio["http://trap:11434"] == dyva.TIER_BAD   # host-wide skip, raced dead-last
+    hosts = {h for _p, h, _m in dyva.find_servers("qwen3.8")}
+    assert "http://trap:11434" not in hosts   # conclusive honeypot: HARD-excluded, never a candidate
 
 
 def test_find_servers_attested_pass_lifts_unknown_above_cold(db, monkeypatch):

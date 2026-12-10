@@ -4184,6 +4184,18 @@ def mark_unreachable(host):
     db.commit()
 
 
+def clear_unreachable(host):
+    """Drop the host-wide dead-socket mark so a host that's actually UP re-enters routing at once
+    instead of waiting out the cooldown. Used by the retest button (and any success path) — the
+    breaker over-condemns on a transient blip, and dozens of live hosts can sit marked. Best-effort."""
+    try:
+        db = _get_db()
+        db.execute("DELETE FROM host_status WHERE host=? AND model=?", (host, UNREACHABLE_KEY))
+        db.commit()
+    except Exception as e:
+        log.debug(f"clear_unreachable: {e}")
+
+
 # Substrings that mark a host rejecting a prompt because it overran the context window
 # it was LOADED with. Collected from every dialect/transport we've actually seen do it:
 #   exceed_context_size_error        LM Studio (structured error `type`)
@@ -5011,6 +5023,17 @@ def load_unreachable():
     return {h for (h,) in _get_db().execute(
         f"SELECT host FROM host_status WHERE model IN (?,?) AND state='bad' AND {_LIVE_REAL}",
         (UNREACHABLE_KEY, HONEYPOT_KEY)).fetchall()}
+
+
+def load_honeypots():
+    """Hosts carrying the conclusive-honeypot sentinel (HONEYPOT_KEY). Unlike UNREACHABLE_KEY (a
+    dead socket that can come back, raced TIER_BAD as a last resort), a honeypot is the one negative
+    dyva trusts absolutely: it is HARD-excluded from routing — never contacted at any tier, whatever
+    other reputation the machine has earned (a passing smoke on one model must not buy it back in).
+    Local sentinels only; peer-attested honeypots come from load_attested_honeypots()."""
+    return {h for (h,) in _get_db().execute(
+        f"SELECT host FROM host_status WHERE model=? AND state='bad' AND {_LIVE_REAL}",
+        (HONEYPOT_KEY,)).fetchall()}
 
 
 def load_unreachable_cooling(within_s=UNREACHABLE_COOLDOWN):
@@ -6431,6 +6454,9 @@ def _find_servers_raw(sub, caps=None):
     # attested honeypots: an inherited honeypot is treated exactly like one we found —
     # skipped without contact (gossiper). attested_pass fills a blank the other way (below).
     unreachable = load_unreachable() | load_attested_honeypots()
+    # Honeypots are HARD-excluded below (a conclusive honeypot is never contacted), separately from
+    # `unreachable` which only demotes to TIER_BAD. Local sentinel + peer-attested, both unioned.
+    honeypots = load_honeypots() | load_attested_honeypots()
     attested_pass = load_attested_pass()
     attested_pass_hosts = {k.split(" ", 1)[0] for k in attested_pass}   # host-level, for "any" queries
     cooling = load_unreachable_cooling()   # dead-socket hosts still inside UNREACHABLE_COOLDOWN — dropped below
@@ -6488,6 +6514,12 @@ def _find_servers_raw(sub, caps=None):
         # Unreachable cooldown (circuit breaker): a host confirmed dead at the socket within
         # UNREACHABLE_COOLDOWN is dropped — don't re-probe a corpse every request. It re-enters
         # as a half-open TIER_BAD candidate once the window elapses (see load_unreachable_cooling).
+        # Conclusive honeypot (local sentinel or peer-attested): HARD skip, before any tier or
+        # good-model consideration. A honeypot machine is never contacted — no last resort, no
+        # buy-back from a model that happened to pass smoke. This is the exclusion the comment at
+        # load_unreachable always promised but host_tier only ever demoted to TIER_BAD.
+        if host in honeypots:
+            continue
         if host in cooling:
             continue
         # One pass: pattern-match AND drop embedders. Embedding models can't chat, so a plain
@@ -7803,7 +7835,7 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
             # "busy beats none" behaviour, so it stays unleased.
             _leased = False
             if banker_key is not None:
-                if not _banker.withdraw(banker_key, [_ih], 1, waiter=wwid).hosts:
+                if not _banker.withdraw(banker_key, [_ih], 1).hosts:
                     _starved[0] += 1
                     # Record WHICH host we skipped for being leased, so a caller that
                     # wants busy-beats-none fallback (media: thin pool, one good
@@ -10693,12 +10725,16 @@ async def _stream_chat_failover(request, session, model, servers, opayload,
             _clear_empty_strikes(host, full)   # a real answer clears any transient-empty tally
             break
         if status == "client":
-            # The user's connection dropped mid-stream — a completed answer returns "done", so
-            # "client" means they bailed BEFORE it finished: they weren't waiting on this host.
-            # The old code treated this exactly like "done" (recorded nothing), so the host kept
-            # its reputation and warm pin and the next turn snapped right back onto the slow/hung
-            # host that just lost them. Count it as a 👎 instead.
-            _downvote_dropped_host(host, full)
+            # The client connection dropped. That only counts against the host if the host gave
+            # the user NOTHING — then they bailed ON a slow/hung host, and a 👎 steers others off
+            # it. But a host that already produced output is NOT at fault: a burst client (saseo)
+            # closes the socket the instant it has its answer, so the terminal write races the
+            # close and a COMPLETED answer surfaces here as 'client'. Deranking then punishes a
+            # host that just worked and un-sticks it, so the next job won't reuse it — the
+            # warm-reuse regression. Only an empty-handed drop earns the derank.
+            # (partial[0] = content chars, partial[1] = tool-call-argument chars.)
+            if (len(partial[0]) + partial[1]) == 0:
+                _downvote_dropped_host(host, full)
             break
         if status == "empty":
             # Finished cleanly but delivered NOTHING — the whole answer went into the
@@ -12559,6 +12595,42 @@ async def handle_host_info(request):
     if rec is None and not out.get("reputation"):
         return web.json_response(out, status=404)
     return web.json_response(out)
+
+
+async def handle_retest_host(request):
+    """
+    Re-probe one host and clear its 'unreachable' mark if it answers.
+    ---
+    tags: [Monitoring]
+    summary: GET /retest-host?host=… — liveness re-probe; clears the dead-socket mark on success
+    description: >
+      The host-detail card's retest button. The unreachable breaker over-condemns on a transient
+      blip, leaving live hosts marked for the cooldown. This probes the host NOW (same reachability
+      check the race uses) and, if it answers, deletes the host-wide unreachable mark and the
+      in-process connect-fail memo so it re-enters routing immediately. Not admin-gated: it only
+      clears a stale mark when the host actually responds, and a still-dead host is re-marked on
+      its next real attempt anyway.
+    parameters:
+      - in: query
+        name: host
+        schema: {type: string}
+        required: true
+        description: Host (scheme + ip:port) to re-probe
+    responses:
+      '200': {description: '{host, reachable}'}
+      '400': {description: host required}
+    """
+    host = (request.query.get("host") or "").strip()
+    if not host:
+        return web.json_response({"error": "host is required"}, status=400)
+    reachable = await probe_host(request.app["session"], host)
+    if reachable:
+        clear_unreachable(host)
+        _connect_fail_memo.pop(host, None)   # drop the short burst-dedup skip too
+        await broadcast_activity(host, "", "connected", f"retest: {host} is reachable — cleared unreachable")
+    else:
+        await broadcast_activity(host, "", "failed", f"retest: {host} still unreachable")
+    return web.json_response({"host": host, "reachable": reachable})
 
 
 async def handle_host_flag(request):
@@ -26056,6 +26128,7 @@ def make_app():
     swagger.add_post("/shutdown", handle_shutdown)
     swagger.add_get("/host-info", handle_host_info)
     swagger.add_post("/host-flag", handle_host_flag)
+    swagger.add_get("/retest-host", handle_retest_host)
     swagger.add_get("/host-search", handle_host_search)
     swagger.add_get("/unfurl", handle_unfurl)
     swagger.add_get("/api/stats", handle_stats)
@@ -26256,8 +26329,34 @@ def banner():
             print("\033[11A")
             time.sleep(0.04)
 
+def _raise_fd_limit():
+    """Lift the open-file soft limit to the hard max. The outbound connector is limit=0
+    (unlimited), so a burst of concurrent races tries to open thousands of sockets at once. At the
+    usual 1024 soft limit that hits EMFILE ('Too many open files') and EVERY new connection fails
+    — which probe_host reads as 'unreachable', falsely condemning LIVE hosts host-wide. That is the
+    0.3%-respond-under-dyva vs 80%-by-hand gap: fd exhaustion masquerading as a dead pool. Returns
+    (old_soft, new_soft) for the log, or None if it couldn't (non-POSIX, or already maxed)."""
+    try:
+        import resource
+    except Exception:
+        return None
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft >= hard:
+            return None
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+        return (soft, hard)
+    except Exception:
+        return None
+
+
 def main():
     global TIMEOUT, PORT, WORKER_COUNT, _LOCAL, _CURLIFY, BASE_PATH, ACTIVITY_LOG, SOCKS_PROXY
+
+    _fd = _raise_fd_limit()
+    if _fd:
+        log.info(f"raised open-file limit {_fd[0]} -> {_fd[1]} (connector is unlimited; 1024 fds "
+                 f"caused EMFILE under load -> false 'unreachable' on live hosts)")
 
     parser = argparse.ArgumentParser(description="dyva - Like the Ollama :cloud models, but you don't pay.")
     parser.add_argument("-p", "--port",     type=int, default=PORT, help=f"port to listen on (default: {PORT})")

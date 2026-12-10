@@ -563,7 +563,8 @@ a.host-name:hover{color:var(--accent);text-decoration:underline}
 /* admin action, pulled to the right end of the badges row (same row) — an actual flag glyph on a
    slight-red button, filled solid red once flagged. Deliberately not a pill badge, so it reads as
    a control, not a status. margin-left:auto does the right-pull inside the flex badges row. */
-.hd-flag-btn{display:inline-flex;align-items:center;gap:4px;margin-left:auto;font-size:.64rem;
+.hd-actions{margin-left:auto;display:inline-flex;gap:6px;align-items:center}   /* right-aligned button group */
+.hd-flag-btn{display:inline-flex;align-items:center;gap:4px;font-size:.64rem;
   padding:2px 8px;border-radius:5px;cursor:pointer;white-space:nowrap;
   background:var(--err-bg,rgba(220,80,80,.1));border:1px solid rgba(220,80,80,.4);color:var(--err,#d05050);
   opacity:.9;transition:background .12s,opacity .12s,border-color .12s,filter .12s}
@@ -572,6 +573,10 @@ a.host-name:hover{color:var(--accent);text-decoration:underline}
 .hd-flag-btn.flagged{background:var(--err,#d05050);border-color:var(--err,#d05050);color:#fff;opacity:1}
 .hd-flag-btn.flagged:hover{filter:brightness(1.1)}
 .hd-flag-btn:disabled{opacity:.5;cursor:default}
+.hd-retest-btn{display:inline-flex;align-items:center;gap:4px;font-size:.64rem;padding:2px 8px;border-radius:5px;
+  cursor:pointer;white-space:nowrap;background:var(--card);border:1px solid var(--border);color:var(--text-2);opacity:.9}
+.hd-retest-btn:hover{background:var(--accent-bg);border-color:var(--accent);color:var(--accent);opacity:1}
+.hd-retest-btn:disabled{opacity:.5;cursor:default}
 .hd-row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px solid var(--border);font-size:.84rem}
 .hd-row .hd-k{color:var(--text-dim);flex:0 0 auto}
 .hd-row .hd-v{color:var(--text-2);text-align:right;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:.8rem}
@@ -2873,6 +2878,19 @@ function _wireHostVotes(){
         .catch(function(){fb.disabled=false;});
       return;
     }
+    // retest an unreachable host: re-probe; on success the mark is cleared and we redraw (badge gone).
+    var rtb=e.target.closest&&e.target.closest('button[data-retest]');
+    if(rtb&&!rtb.disabled){
+      var rhost=body.getAttribute('data-host');if(!rhost)return;
+      rtb.disabled=true;var _ro=rtb.innerHTML;rtb.textContent='testing…';
+      fetch('retest-host?host='+encodeURIComponent(rhost),{cache:'no-store'})
+        .then(function(r){if(!r.ok)throw 0;return r.json()})
+        .then(function(res){
+          if(res&&res.reachable){openHostDetail(rhost);refreshModelBars();}   // up -> cleared, redraw
+          else{rtb.textContent='still down';setTimeout(function(){rtb.innerHTML=_ro;rtb.disabled=false;},1600);}
+        }).catch(function(){rtb.innerHTML=_ro;rtb.disabled=false;});
+      return;
+    }
     var b=e.target.closest&&e.target.closest('button[data-vote]');if(!b||b.disabled)return;
     var host=body.getAttribute('data-host'),model=b.getAttribute('data-model'),vote=b.getAttribute('data-vote');
     if(!host||!model)return;
@@ -2970,7 +2988,15 @@ function hostDetailHtml(host,j){
       '" data-flagaction="'+(_flagged?'unflag':'flag')+'" title="'+escHtml(_tt)+'">'+
       '<span class="hd-flag-ico">⚑</span>'+(_flagged?'Flagged':'Flag')+'</button>';
   }
-  if(b.length||_flagBtn)h.push('<div class="hd-badges">'+b.join('')+_flagBtn+'</div>');
+  // Retest: re-probe a host marked unreachable and clear the mark if it answers (the breaker
+  // over-condemns live hosts). Shown whenever the unreachable badge is — no admin gate, since it
+  // only clears a stale mark when the host actually responds.
+  var _retestBtn='';
+  if(j.host_flags&&j.host_flags.unreachable){
+    _retestBtn='<button type="button" class="hd-retest-btn" data-retest="1" title="Re-probe this host; clears the unreachable mark if it answers"><span class="hd-flag-ico">↻</span>retest</button>';
+  }
+  var _actions=(_retestBtn||_flagBtn)?('<span class="hd-actions">'+_retestBtn+_flagBtn+'</span>'):'';
+  if(b.length||_actions)h.push('<div class="hd-badges">'+b.join('')+_actions+'</div>');
   function row(k,v){return v?('<div class="hd-row"><span class="hd-k">'+k+'</span><span class="hd-v">'+v+'</span></div>'):''}
   h.push(row('host','<a href="'+escHtml(href)+'" target="_blank" rel="noopener noreferrer">'+escHtml(url)+' ↗</a>'));
   if(j.asn)h.push(row('network','AS'+j.asn+(j.as_org?' · '+escHtml(j.as_org):'')));
