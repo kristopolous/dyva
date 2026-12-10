@@ -44,6 +44,14 @@ LEASE_TTL = 300.0
 MRU_TTL = 270.0
 # Jobs per host. 1 = exclusive.
 DEPTH = 1
+# After a deposit, a freed host is reserved for the workers ALREADY waiting on it (oldest first)
+# for this long, so a worker that just started polling can't grab it before the one that has been
+# parked on it re-polls. Must comfortably exceed the race's WARMING_RETRY (~5s) re-poll cadence.
+# Then the reservation lapses, so a waiter whose race ended can't deadlock the host forever.
+RESERVE_GRACE = 7.0
+# A waiter that hasn't asked again within this has stopped polling (its race resolved or was
+# stopped) and no longer holds its place in line.
+WAITER_TTL = 15.0
 
 
 class Withdrawal:
@@ -73,14 +81,23 @@ class Withdrawal:
 
 
 class Banker:
-    def __init__(self, depth=DEPTH, lease_ttl=LEASE_TTL, mru_ttl=MRU_TTL):
+    def __init__(self, depth=DEPTH, lease_ttl=LEASE_TTL, mru_ttl=MRU_TTL,
+                 reserve_grace=RESERVE_GRACE, waiter_ttl=WAITER_TTL):
         self.depth = depth
         self.lease_ttl = lease_ttl
         self.mru_ttl = mru_ttl
+        self.reserve_grace = reserve_grace
+        self.waiter_ttl = waiter_ttl
         # host -> list of lease expiry timestamps (length == jobs currently on it)
         self._leases = collections.defaultdict(list)
         # model key -> {host: last served ts}, most recent last
         self._mru = collections.defaultdict(collections.OrderedDict)
+        # FAIRNESS: host -> {waiter_id: [first_wait_ts, last_seen_ts]}. A worker that finds a host
+        # busy (or reserved for someone older) registers here; the oldest live waiter gets the host
+        # when it next frees, so a 10-minute-old worker isn't lapped by one that just started.
+        self._waiters = collections.defaultdict(collections.OrderedDict)
+        # host -> ts of its last deposit, the start of its reserve-for-waiters grace window.
+        self._freed_at = {}
 
     # ---- internals ---------------------------------------------------------
 
@@ -103,9 +120,50 @@ class Banker:
                 del entries[host]
             if not entries:
                 del self._mru[key]
+        # expired reserve-grace markers
+        for host in [h for h, t in self._freed_at.items() if now - t > self.reserve_grace]:
+            del self._freed_at[host]
+        # waiters that stopped polling (race ended) no longer hold their place
+        for host in list(self._waiters):
+            wd = self._waiters[host]
+            for wkr in [w for w, (_fw, ls) in wd.items() if now - ls > self.waiter_ttl]:
+                del wd[wkr]
+            if not wd:
+                del self._waiters[host]
 
     def _free(self, host):
         return len(self._leases.get(host, ())) < self.depth
+
+    # ---- fairness: reserve a freshly-freed host for its oldest live waiter ------
+
+    def _register_waiter(self, host, waiter, now):
+        wd = self._waiters[host]
+        if waiter in wd:
+            wd[waiter][1] = now          # refresh last_seen; keep the original first_wait
+        else:
+            wd[waiter] = [now, now]
+
+    def _clear_waiter(self, host, waiter):
+        wd = self._waiters.get(host)
+        if wd is not None:
+            wd.pop(waiter, None)
+            if not wd:
+                del self._waiters[host]
+
+    def _reserved(self, host, waiter, now):
+        """True iff `host` is inside its post-deposit grace AND a LIVE waiter strictly older than
+        `waiter` is ahead of it in line — so this (newer) caller must stand aside."""
+        freed = self._freed_at.get(host)
+        if freed is None or now - freed > self.reserve_grace:
+            return False                 # no active reservation -> free-for-all
+        wd = self._waiters.get(host)
+        if not wd:
+            return False
+        mine = wd[waiter][0] if waiter in wd else now   # unregistered caller = newest (now)
+        for other, (fw, ls) in wd.items():
+            if other != waiter and now - ls <= self.waiter_ttl and fw < mine:
+                return True
+        return False
 
     # ---- queries -----------------------------------------------------------
 
@@ -143,10 +201,15 @@ class Banker:
 
     # ---- allocation --------------------------------------------------------
 
-    def withdraw(self, key, candidates, n, now=None):
+    def withdraw(self, key, candidates, n, now=None, waiter=None):
         """Lease up to `n` of `candidates`, warm-first. Under-fills rather than
         failing. `starved` is set when we returned nothing (or less than asked) only
-        because everything was already leased."""
+        because everything was already leased.
+
+        `waiter` (the asking worker's id) opts into FAIRNESS: a caller that can't get a host
+        registers in line for it, and a freshly-freed host (within its grace window) is held for
+        the oldest waiter rather than handed to whoever polls first. Omit it for the old
+        free-for-all behaviour (nothing registers, nothing is reserved)."""
         now = self._now(now)
         self._reap(now)
         if not candidates:
@@ -156,8 +219,15 @@ class Banker:
             if len(picked) >= n:
                 break
             if self._free(host):
+                if waiter is not None and self._reserved(host, waiter, now):
+                    self._register_waiter(host, waiter, now)   # stand in line behind the older one
+                    continue
                 self._leases[host].append(now + self.lease_ttl)
+                if waiter is not None:
+                    self._clear_waiter(host, waiter)           # got one — leave the queue
                 picked.append(host)
+            elif waiter is not None:
+                self._register_waiter(host, waiter, now)       # busy — take a place in line
         starved = len(picked) < min(n, len(candidates))
         return Withdrawal(picked, starved=starved)
 
@@ -172,6 +242,9 @@ class Banker:
             held.pop(0)
             if not held:
                 del self._leases[host]
+        # start the grace window: for the next `reserve_grace` seconds this freed host is held for
+        # the workers already queued on it (oldest first), not whoever polls first.
+        self._freed_at[host] = now
 
     def deposit_all(self, hosts, now=None):
         for h in hosts:

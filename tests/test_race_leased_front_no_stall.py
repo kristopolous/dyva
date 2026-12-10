@@ -29,7 +29,7 @@ WIN = "http://winner:8000"
 
 class _Bank:
     """Every 'busy-*' host is perpetually held by another request; everything else is free."""
-    def withdraw(self, key, hosts, n, now=None):
+    def withdraw(self, key, hosts, n, now=None, waiter=None):
         free = [h for h in hosts if "busy" not in h]
         return types.SimpleNamespace(hosts=free[:n])
 

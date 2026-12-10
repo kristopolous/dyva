@@ -9,6 +9,12 @@
     "please provide as much data",
     "my context window is large",
     "ready\\.? .*paste",
-    "provide (the )?(data|dataset|keys|instructions) (to|for) process"
+    "provide (the )?(data|dataset|keys|instructions) (to|for) process",
+    "\\bai (assistant|language model)\\b",
+    "\\bhelpful assistant\\b",
+    "how can i (assist|help) you",
+    "i can (help|assist) you with",
+    "wide range of tasks",
+    "check the inputs,? +check the permissions"
   ]
 }

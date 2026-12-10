@@ -6496,7 +6496,7 @@ def _find_servers_raw(sub, caps=None):
         # one. Carry (raw, canon, is_cloud) so the cloud check and reputation keys below reuse
         # the precomputed forms instead of recomputing canon_pattern(m)/regex per model.
         recs = [(raw, ca, cl) for (raw, lo, ca, emb, cl) in mrecs
-                if (_match_all or _mm(lo)) and (_sub_embed or not emb)]
+                if raw and raw.strip() and (_match_all or _mm(lo)) and (_sub_embed or not emb)]
         if not recs:
             continue
         if not _sub_cloud and any(cl for _r, _c, cl in recs):
@@ -7761,27 +7761,27 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
                 _iter_done[0] = True
             else:
                 _started[0] += 1
-                return it, False
+                return it, False, True
         # 2) Otherwise fill idle capacity with a parked host whose backoff has elapsed —
         #    a warming host that's ready, or a leased host whose lease likely cleared.
         if retry_q:
             retry_q.sort(key=lambda e: e[0])
             if retry_q[0][0] <= now:
-                return retry_q.pop(0)[1], False
-            return None, True          # parked but not ready yet — stay alive and poll
+                return retry_q.pop(0)[1], False, False
+            return None, True, False   # parked but not ready yet — stay alive and poll
         # 3) Nothing ready now. If the sweep is merely permit-gated (fresh candidates
         #    remain), stay alive; only when the pool is fully handed out AND nothing is
         #    parked to retry is the race genuinely spent.
         if not _iter_done[0]:
-            return None, True
+            return None, True, False
         _spent[0] = True
-        return None, False
+        return None, False, False
 
     async def worker():
         nonlocal tried
         while not done.is_set():
             async with iter_lock:
-                item, _waiting = _take_item()
+                item, _waiting, _fresh = _take_item()
             if item is None:
                 if _waiting and not done.is_set():
                     await asyncio.sleep(_RETRY_POLL)   # parked retries pending — stay alive
@@ -7803,7 +7803,7 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
             # "busy beats none" behaviour, so it stays unleased.
             _leased = False
             if banker_key is not None:
-                if not _banker.withdraw(banker_key, [_ih], 1).hosts:
+                if not _banker.withdraw(banker_key, [_ih], 1, waiter=wwid).hosts:
                     _starved[0] += 1
                     # Record WHICH host we skipped for being leased, so a caller that
                     # wants busy-beats-none fallback (media: thin pool, one good
@@ -7820,15 +7820,15 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
                     # "not ready right now", same as a cold one).
                     _now = time.time()
                     async with iter_lock:
-                        # Give back the permit this fresh take charged (_take_item did
-                        # _started += 1 at the hand-out): the lease belongs to ANOTHER request,
-                        # so NO socket was opened and this must not count against the
-                        # _started < _permit gate — the gate paces real CONTACTS. Without the
-                        # refund a front-run of leased hosts (N requests arriving at once all
-                        # holding the top boxes) drains the permit on pure misses, and the sweep
-                        # can't reach a free host until the wave cascade slowly widens _permit
-                        # past the whole wall — a handful of leases throttling 16k hosts.
-                        _started[0] = max(0, _started[0] - 1)
+                        # Give back the permit THIS take charged — but only a FRESH take charged one
+                        # (_take_item did _started += 1); a re-polled parked host did not, so refunding
+                        # it would push _started below the real contact count and over-permit. The
+                        # lease belongs to ANOTHER request, so NO socket was opened and a fresh miss
+                        # must not count against the _started < _permit gate (the gate paces real
+                        # CONTACTS): otherwise a front-run of leased hosts drains the permit on pure
+                        # misses and the sweep can't reach a free host until the wave cascade widens.
+                        if _fresh:
+                            _started[0] = max(0, _started[0] - 1)
                         if not done.is_set() and _now + WARMING_RETRY <= _deadline:
                             retry_q.append([_now + WARMING_RETRY, item])
                     continue          # try the next candidate meanwhile
