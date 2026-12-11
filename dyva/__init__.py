@@ -1774,6 +1774,10 @@ def _worker_peek(wid, text, kind="content"):
         w["last_token"] = time.time()
         k = "peek_think" if kind == "thinking" else "peek_chars"
         w[k] = w.get(k, 0) + len(text)
+        # Output tokens: one streamed delta == one token (a native chunk carries one), counting
+        # content AND thinking (the host's eval_count counts thinking too). A live token count is
+        # the honest straggler signal — a thinking loop at "0 content" still shows tokens climbing.
+        w["peek_toks"] = w.get("peek_toks", 0) + 1
     _worker_tap_push(wid, kind, text)
 
 
@@ -14036,6 +14040,7 @@ async def handle_worker_tap(request):
         # that's "still connecting".
         await ws.send_json({"wid": wid, "tail": w.get("peek") or "",
                             "chars": w.get("peek_chars", 0), "think": w.get("peek_think", 0),
+                            "toks": w.get("ctoks") or w.get("peek_toks", 0),
                             "last_token": w.get("last_token"), "done": bool(w.get("done")),
                             "phase": w.get("phase"),
                             "age": round(time.time() - w["started"], 1) if w.get("started") else None})
@@ -14045,9 +14050,13 @@ async def handle_worker_tap(request):
             except asyncio.TimeoutError:
                 # quiet tick: tell the pane whether the worker finished (so it can close) —
                 # a finished-but-silent worker and a hung one look different to the viewer.
-                if (_workers.get(wid) or {}).get("done"):
+                _wd = _workers.get(wid) or {}
+                if _wd.get("done"):
                     with contextlib.suppress(Exception):
-                        await ws.send_json({"wid": wid, "done": True})
+                        # carry the final token count — ctoks (host's eval_count) once accounted,
+                        # else our streamed-delta tally — so the pane settles on the real number.
+                        await ws.send_json({"wid": wid, "done": True,
+                                            "toks": _wd.get("ctoks") or _wd.get("peek_toks", 0)})
                     break
                 continue
             try:

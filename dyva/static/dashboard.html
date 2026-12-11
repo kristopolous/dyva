@@ -3499,7 +3499,7 @@ connectWorkersWs();
 // The server pushes {tail} (backfill on connect) then {delta} per chunk; a ticker shows how
 // many seconds since the last token, which is the honest stall signal (the card's tps is the
 // host's historical rate, not a live measurement). Closing the overlay closes the socket.
-var _peekWs=null,_peekLast=0,_peekTick=null,_peekDone=false,_peekSeen=false,_peekAge0=null,_peekAgeBase=0,_peekPhase='',_peekChars=0,_peekThink=0,_peekWid=null;
+var _peekWs=null,_peekLast=0,_peekTick=null,_peekDone=false,_peekSeen=false,_peekAge0=null,_peekAgeBase=0,_peekPhase='',_peekChars=0,_peekThink=0,_peekToks=0,_peekWid=null;
 function _peekEl(){
   var ov=document.getElementById('workerPeek');
   if(ov)return ov;
@@ -3533,8 +3533,10 @@ function _peekCounts(){
   // reading e.g. "0 content · 92k thinking" is unmistakably stuck in a reasoning loop; "0 · 0" is
   // a genuinely dead-silent hang. k-abbreviated so a 100M-char loop still fits.
   function n(x){return x>=100000?(Math.round(x/1000)+'k'):(x>=10000?((x/1000).toFixed(1)+'k'):String(x));}
-  if(!_peekChars&&!_peekThink)return null;
-  return n(_peekChars)+' content'+(_peekThink?' · '+n(_peekThink)+' thinking':'')+' chars';
+  if(!_peekChars&&!_peekThink&&!_peekToks)return null;
+  // output tokens lead (content+thinking, the host's eval_count sense), char split follows
+  var tok=_peekToks?n(_peekToks)+' tok · ':'';
+  return tok+n(_peekChars)+' content'+(_peekThink?' · '+n(_peekThink)+' thinking':'')+' chars';
 }
 function _peekMeta(){
   var m=document.getElementById('wpMeta');if(!m)return;
@@ -3562,7 +3564,7 @@ function _peekMeta(){
 function openWorkerPeek(wid,label){
   var ov=_peekEl();
   if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
-  _peekDone=false;_peekLast=0;_peekSeen=false;_peekAge0=null;_peekAgeBase=0;_peekPhase='';_peekChars=0;_peekThink=0;_peekWid=wid;
+  _peekDone=false;_peekLast=0;_peekSeen=false;_peekAge0=null;_peekAgeBase=0;_peekPhase='';_peekChars=0;_peekThink=0;_peekToks=0;_peekWid=wid;
   ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8);
   ov.querySelector('#wpBody').textContent='';
   ov.classList.add('open');_peekMeta();
@@ -3579,10 +3581,13 @@ function openWorkerPeek(wid,label){
     if(typeof d.phase==='string')_peekPhase=d.phase||'';
     if(typeof d.chars==='number')_peekChars=d.chars;  // backfill totals (set, not add)
     if(typeof d.think==='number')_peekThink=d.think;
+    if(typeof d.toks==='number')_peekToks=d.toks;      // backfill/final token count (set, not add)
     var body=document.getElementById('wpBody');if(!body)return;
     if(typeof d.tail==='string'&&d.tail){body.textContent+=d.tail;body.scrollTop=body.scrollHeight;}
     if(typeof d.delta==='string'){
-      // a live token: count it by kind, and mark thinking so a reasoning loop reads as such
+      // a live token: count it by kind (one delta == one output token), and mark thinking so a
+      // reasoning loop reads as such
+      _peekToks++;
       if(d.kind==='thinking'){_peekThink+=d.delta.length;body.textContent+=d.delta;}
       else{_peekChars+=d.delta.length;body.textContent+=d.delta;}
       body.scrollTop=body.scrollHeight;_peekLast=Date.now();

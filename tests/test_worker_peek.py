@@ -57,6 +57,22 @@ def test_content_and_thinking_are_counted_separately():
         dyva._workers.pop(wid, None)
 
 
+def test_output_tokens_count_one_per_streamed_delta():
+    # Each streamed delta is one output token (a native chunk carries one token). Output tokens
+    # are content AND thinking — the host's eval_count counts thinking too — so a thinking loop
+    # with zero content still has a climbing token count: the honest "it HAS been generating,
+    # just not for you" signal the peek should surface next to the char counts.
+    wid = "peek-toks"
+    _mk(wid)
+    try:
+        dyva._worker_peek(wid, "The")
+        dyva._worker_peek(wid, " answer")
+        dyva._worker_peek(wid, "hmm", kind="thinking")   # thinking tokens count toward output
+        assert dyva._workers[wid]["peek_toks"] == 3
+    finally:
+        dyva._workers.pop(wid, None)
+
+
 def test_peek_is_best_effort_on_unknown_or_empty():
     # an unknown wid or an empty delta must never raise out of the hot stream path.
     dyva._worker_peek("no-such-worker", "x")
