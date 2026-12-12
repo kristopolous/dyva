@@ -5321,7 +5321,8 @@ var SLASH_COMMANDS=[
   {cmd:'retitle',  arg:'[title]',  desc:'set the chat title (blank asks the model to generate one)'},
   {cmd:'search_chats', arg:'<query>', desc:'search your past chats for a word or phrase'},
   {cmd:'system',   arg:'[prompt]', desc:'set or show this chat’s system prompt'},
-  {cmd:'test',     arg:'',         desc:'probe the hosts with the quick test and cull the bogus ones'},
+  // /test (single-host quick probe) was retired — routing now probes hosts on every request,
+  // so the manual single-shot check earned its keep no longer. /test-all (the full sweep) stays.
   {cmd:'test-all', arg:'',         desc:'sweep: probe every not-yet-verified host for this model and cull all the bogus ones'}
 ];
 // Everything a note links to opens in a new tab — a host, and equally a file
@@ -5702,10 +5703,6 @@ function handleSlashCommand(text){
       })
       .catch(function(e){note.set('could not switch host: '+e.message,'err')});
     return true;
-  }else if(cmd==='test'){
-    _dyvaInfo=true;
-    document.getElementById('chatInput').value=DYVA_INFO_TAG+':test';
-    return false;   // fall through: probe the hosts and cull the bogus ones
   }else if(cmd==='test-all'){
     _dyvaInfo=true;
     document.getElementById('chatInput').value=DYVA_INFO_TAG+':test-all';

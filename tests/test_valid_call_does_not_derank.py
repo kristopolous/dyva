@@ -1,20 +1,28 @@
-"""A valid call must not derank the host — pytest.
+"""A client disconnect — of any kind — must not derank the host — pytest.
 
-The warm-reuse regression, at the level that actually matters: the reranker. A burst client
-(saseo) closes each socket the instant it has its answer, so the terminal write races the close
-and `_pump_stream` returns 'client' for an answer the host ACTUALLY COMPLETED. The committed-stream
-handler then runs `_downvote_dropped_host`, which writes `add_rerank(host, -1)` — a global, expiring
-within-tier demotion. So a host that just produced a full answer is reranked down for every
-request, and the next job doesn't reuse the host it just proved works. The live reranker.db fills
-with -1 rows for good hosts; clearing it restores routing.
+A client disconnect surfaces from `_pump_stream` as status 'client'. The committed-stream handler
+then runs `_abandon_dropped_host`. That handler used to write `add_rerank(host, -1)` — a global,
+expiring within-tier demotion that steered EVERY other request and user off the host — whenever
+the drop was empty-handed (the host had produced nothing yet).
 
-Invariant: a client disconnect only counts against a host that gave the user NOTHING (they bailed
-ON a slow/hung host). A host that produced output — a completed answer, or a healthy stream the
-burst client simply closed — must keep its standing. A valid call writes no derank.
+That global insertion is now removed: a disconnect is the USER's choice (they hit stop, closed the
+tab, changed their mind, or a burst client had its answer and moved on), never a verdict on the
+host, so it must never touch the global reranker or reputation. Two shapes of disconnect, one rule:
 
-This drives the REAL `_stream_chat_failover` + `_pump_stream` + `_downvote_dropped_host` +
+  - completed-then-closed: a burst client (saseo) closes the socket the instant it has its answer,
+    so the terminal write races the close and a COMPLETED answer surfaces as 'client'. Deranking a
+    host that just answered was the warm-reuse regression — reranker.db filled with -1 rows for
+    good hosts and the next job wouldn't reuse the host it just proved works.
+  - empty-handed drop: the host had produced nothing when the client went away. We used to call
+    this a 👎 and derank globally; that was wrong too — the user aborting a slow host is not grounds
+    to sink it for everyone else, who may be getting served fine. One person's abort, one person's
+    routing (the per-context pin-bust in _abandon_dropped_host), nothing global.
+
+This drives the REAL `_stream_chat_failover` + `_pump_stream` + `_abandon_dropped_host` +
 `add_rerank`/`rerank_scores`. The only fakes are the external endpoints (the upstream socket and
-the client socket), never the decision under test.
+the client socket), never the decision under test. Both tests go RED against the shipped code (the
+empty-handed one most sharply — it was the live -1-writer) and GREEN once the global insertion is
+gone.
 """
 import asyncio
 import os
@@ -98,9 +106,11 @@ class _ClientGoneFromTheStart:
         raise aiohttp.ClientConnectionResetError("client gone")
 
 
-def test_empty_handed_drop_still_deranks(monkeypatch):
-    # The other half of the invariant: a drop on a host that produced NOTHING is a real 👎 — the
-    # user bailed ON a slow/hung host, and others should steer off it. The fix must not disable this.
+def test_empty_handed_drop_also_writes_no_derank(monkeypatch):
+    # The sharp half: this is the case the shipped code DID derank. A drop on a host that produced
+    # NOTHING used to write add_rerank(-1); the retracted premise called it "the user bailed ON a
+    # slow host, steer everyone off it." It no longer deranks — aborting is the user's own choice,
+    # never a global verdict. RED against the shipped code (it wrote -1 here), GREEN after.
     _fresh(monkeypatch)
     wid = "job-empty"
     dyva._workers[wid] = {}
@@ -115,8 +125,8 @@ def test_empty_handed_drop_still_deranks(monkeypatch):
         dyva._workers.pop(wid, None)
 
     nh = dyva._norm_host(HOST)
-    assert dyva.rerank_scores().get(nh, 0) == -1, \
-        "a drop on a host that produced nothing must still derank it (the user bailed ON it)"
+    assert dyva.rerank_scores().get(nh, 0) == 0, \
+        "an aborted request must not write a global reranker vote, even empty-handed"
 
 
 if __name__ == "__main__":

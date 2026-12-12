@@ -4783,15 +4783,16 @@ def _affinity_abandon_ctx(host):
     _affinity_derank_ctx(host)
 
 
-def _downvote_dropped_host(host, model=None):
-    """A user's connection dropped mid-stream — they stopped waiting on this host. Treat it as
-    a 👎, not a success: a temporary, expiring GLOBAL derank (add_rerank -1, exactly what the
-    thumbs-down button does) so OTHER requests also steer off a host that's burning people,
-    unpin its sticky, and bust THIS context's warm pin + context-derank so the next turn can't
-    snap straight back onto it. All soft and self-expiring — never a reputation write.
-    Best-effort: teardown must never raise out of here."""
-    with contextlib.suppress(Exception):
-        add_rerank(host, -1, RERANK_DOWN_SECS)
+def _abandon_dropped_host(host, model=None):
+    """A user's connection dropped mid-stream (they hit stop, closed the tab, or a burst client
+    had its answer and moved on). That is the USER's choice, NOT evidence the host is bad — so
+    do NOT treat it as a 👎. We used to add_rerank(host,-1) here, a GLOBAL reorder vote that sank
+    the host to the back of the pool for every other request and user on one person's abort; that
+    was wrong and is gone. No global reranker vote, no reputation write. All we release is this
+    context's claim on the host: drop its last-success sticky so routing re-races instead of
+    shortcutting straight back to a host someone just bailed on, and bust THIS context's warm pin
+    + context-derank so the next turn of this conversation isn't handed back to it. Per-crc, soft,
+    self-expiring. Best-effort: teardown must never raise out of here."""
     with contextlib.suppress(Exception):
         clear_last(host)
     with contextlib.suppress(Exception):
@@ -10755,16 +10756,17 @@ async def _stream_chat_failover(request, session, model, servers, opayload,
             _clear_empty_strikes(host, full)   # a real answer clears any transient-empty tally
             break
         if status == "client":
-            # The client connection dropped. That only counts against the host if the host gave
-            # the user NOTHING — then they bailed ON a slow/hung host, and a 👎 steers others off
-            # it. But a host that already produced output is NOT at fault: a burst client (saseo)
-            # closes the socket the instant it has its answer, so the terminal write races the
-            # close and a COMPLETED answer surfaces here as 'client'. Deranking then punishes a
-            # host that just worked and un-sticks it, so the next job won't reuse it — the
-            # warm-reuse regression. Only an empty-handed drop earns the derank.
+            # The client connection dropped. An abort is the USER's choice, not a verdict on the
+            # host, so it NEVER touches the global reranker or reputation (we used to add_rerank a
+            # 👎 here — removed). All we do, and only when the host gave this context NOTHING, is
+            # release this context from the host: unpin its sticky and bust its warm pin so the
+            # next turn isn't snapped straight back onto a host someone just bailed on. We gate on
+            # empty-handed because a burst client (saseo) closes the socket the instant it has its
+            # answer, so a COMPLETED answer races the close and surfaces here as 'client' — and a
+            # host that just answered must keep its warm pin (the warm-reuse regression).
             # (partial[0] = content chars, partial[1] = tool-call-argument chars.)
             if (len(partial[0]) + partial[1]) == 0:
-                _downvote_dropped_host(host, full)
+                _abandon_dropped_host(host, full)
             break
         if status == "empty":
             # Finished cleanly but delivered NOTHING — the whole answer went into the
