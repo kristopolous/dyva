@@ -30,7 +30,9 @@ def test_backfill_and_totals(monkeypatch, tmp_path):
         {"date": now - 86400 * 3, "host": "1.1.1.1:11434", "model": "qwen3.8-27b", "up": 5, "down": 0, "tps": None},
     ])
     agg = dyva._stats_aggregate("")        # first call triggers the backfill
-    assert agg["totals"] == {"up": 305, "down": 60, "reqs": 3}
+    t = agg["totals"]
+    assert (t["up"], t["down"], t["reqs"]) == (305, 60, 3)
+    assert isinstance(t["cost"], (int, float)) and t["cost"] >= 0   # informational "street value"
     m = {r["name"]: r for r in agg["models"]}
     assert m["qwen3.8-27b"]["up"] == 105 and m["qwen3.8-27b"]["down"] == 50
     assert m["qwen3.8-27b"]["tps"] == 20.0 and m["qwen3.8-27b"]["last"] is not None
@@ -58,7 +60,8 @@ def test_q_filter_matches_model_or_host(monkeypatch, tmp_path):
     ])
     assert [r["name"] for r in dyva._stats_aggregate("qwen")["models"]] == ["qwen3.8-27b"]
     assert [r["name"] for r in dyva._stats_aggregate("2.2.2.2")["models"]] == ["llama3:8b"]  # by host
-    assert dyva._stats_aggregate("nothingmatches")["totals"] == {"up": 0, "down": 0, "reqs": 0}
+    assert dyva._stats_aggregate("nothingmatches")["totals"] == {
+        "up": 0, "down": 0, "reqs": 0, "cost": 0}   # no matches -> no street value
 
 
 def test_dual_write_lands_in_both(monkeypatch, tmp_path):

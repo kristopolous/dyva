@@ -1103,6 +1103,12 @@ body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:no
 .settings-shutdown{flex:0 0 auto;background:transparent;border:1px solid #a73d5d;color:#e5668a;border-radius:var(--r-md);padding:6px 16px;font:inherit;font-size:var(--fs-sm);cursor:pointer}
 .settings-shutdown:hover{background:#a73d5d;color:#fff}
 .settings-shutdown[disabled]{opacity:.6;cursor:default}
+.settings-restart{flex:0 0 auto;background:transparent;border:1px solid var(--accent,#5b6ee1);color:var(--accent,#8a97ff);border-radius:var(--r-md);padding:6px 16px;font:inherit;font-size:var(--fs-sm);cursor:pointer}
+.settings-restart:hover{background:var(--accent,#5b6ee1);color:#fff}
+.settings-restart[disabled]{opacity:.6;cursor:default}
+.settings-servermeta{margin-top:10px;font-size:var(--fs-sm);color:var(--muted,#8b8f9a);opacity:.85}
+.settings-servermeta b{color:inherit;font-weight:600}
+.settings-servermeta #settingsUptime:not(:empty){margin-left:0}
 .settings-save{background:var(--accent-bg-active);color:var(--accent-bright);border:none;border-radius:var(--r-md);padding:var(--sp-3) var(--sp-6);font-size:var(--fs-md);cursor:pointer}
 .settings-save:hover{background:var(--accent-bg-hover)}
 .settings-status{color:var(--ok);font-size:var(--fs-sm)}
@@ -2104,7 +2110,9 @@ body.dragging-image .hist-item{cursor:grabbing}
 </div>
 <div class="settings-card" id="serverCard">
 <div class="settings-card-title">Server</div>
+<label class="setting"><span class="setting-text"><span class="setting-name">Restart dyva</span><small class="setting-help">Stop and relaunch the server process (reloads the current build). The page reconnects on its own once it's back. Admin-gated: requires the admin password when one is set.</small></span><button type="button" id="restartBtn" class="settings-restart">Restart</button></label>
 <label class="setting"><span class="setting-text"><span class="setting-name">Shut down dyva</span><small class="setting-help">Stop the server process (like Ctrl+C in the terminal). You'll need host/terminal access to start it again. Admin-gated: requires the admin password when one is set.</small></span><button type="button" id="shutdownBtn" class="settings-shutdown">Shutdown</button></label>
+<div class="settings-servermeta" data-start-ts="__START_TS__">dyva <b>__DYVA_VERSION__</b><span id="settingsUptime"></span></div>
 </div>
 </div>
 </div></div>
@@ -10725,10 +10733,14 @@ function _fmtUptime(s){
   return dd>0?(dd+'d '+hms):hms;
 }
 function _tickUptime(){
-  var el=document.getElementById('statsUptime');if(!el)return;
-  if(!_serverStartTs){el.textContent='';el.title='';return;}
-  el.textContent='up '+_fmtUptime(Date.now()/1000-_serverStartTs);
-  el.title='server started '+new Date(_serverStartTs*1000).toISOString().replace('T',' ').slice(0,19)+' UTC';
+  // Drives TWO counters independently (stats header + Settings→Server box); don't early-return
+  // on one being absent, or the other starves when its tab isn't in the DOM.
+  var up=_serverStartTs?('up '+_fmtUptime(Date.now()/1000-_serverStartTs)):'';
+  var title=_serverStartTs?('server started '+new Date(_serverStartTs*1000).toISOString().replace('T',' ').slice(0,19)+' UTC'):'';
+  var el=document.getElementById('statsUptime');
+  if(el){el.textContent=up;el.title=title;}
+  var sel=document.getElementById('settingsUptime');
+  if(sel){sel.textContent=up?(' · '+up):'';sel.title=title;}
 }
 function renderStats(d){
   var t=(d&&d.totals)||{};
@@ -11330,6 +11342,49 @@ function adminHeaders(extra){var h=Object.assign({},extra||{});var k=adminKey();
       sb.textContent='Stopped';
     }).catch(function(){sb.textContent='Stopped';});   // the server dropping the connection IS the success signal
   });
+})();
+// Restart: same admin-gated stop as Shutdown, but the process re-execs. The old server drops the
+// connection as it goes down; we wait out the graceful stop, then poll /api/version until the NEW
+// process answers and reload. The initial delay is deliberately past the graceful-shutdown window
+// so we don't detect the OLD server still winding down and reload into it.
+(function(){
+  var rb=document.getElementById('restartBtn');
+  if(!rb)return;
+  var sb=document.getElementById('shutdownBtn');
+  function waitForBack(){
+    rb.textContent='Reconnecting…';
+    var tries=0;
+    function poll(){
+      tries++;
+      fetch('api/version?_='+Date.now(),{cache:'no-store'}).then(function(r){
+        if(!r.ok)throw 0;
+        rb.textContent='Back ✓';location.reload();
+      }).catch(function(){
+        if(tries>90){rb.textContent='Still restarting — reload manually';rb.disabled=false;return;}
+        setTimeout(poll,1000);
+      });
+    }
+    setTimeout(poll,4500);   // let the 0.3s flush + graceful stop (≤3s) + rebind happen first
+  }
+  rb.addEventListener('click',function(){
+    if(!confirm('Restart dyva? The server stops and relaunches (reloads the current build). This page reconnects automatically once it is back.'))return;
+    rb.disabled=true;rb.textContent='Restarting…';if(sb)sb.disabled=true;
+    fetch('restart',{method:'POST',headers:adminHeaders()}).then(function(r){
+      if(r.status===403){alert('Admin password required.');rb.disabled=false;rb.textContent='Restart';if(sb)sb.disabled=false;return;}
+      waitForBack();
+    }).catch(function(){waitForBack();});   // a dropped connection IS the restart beginning
+  });
+})();
+// Server version + live uptime in the Settings → Server box. Reuses the stats uptime machinery
+// (_serverStartTs / _fmtUptime / _tickUptime); seed _serverStartTs from the box's data-start-ts
+// so uptime shows immediately even if the Stats tab was never opened, and start the 1s ticker.
+(function(){
+  var meta=document.querySelector('.settings-servermeta');
+  if(!meta)return;
+  var ts=parseFloat(meta.getAttribute('data-start-ts'));
+  if(ts>0&&!_serverStartTs)_serverStartTs=ts;
+  _tickUptime();
+  if(!_uptimeTimer)_uptimeTimer=setInterval(_tickUptime,1000);
 })();
 // Inject the password inputs from their <template>s on first Settings open, so
 // there is no live <input type=password> in the DOM on page load (which would

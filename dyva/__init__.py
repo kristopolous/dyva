@@ -447,6 +447,16 @@ TOOL_RESUME = False
 # come back. WARMING_RETRY is how long we wait before re-fronting such a host, retried
 # until it's ready or the request TIMEOUT lapses.
 WARMING_RETRY = 5
+# BUT a 503 "maximum pending requests exceeded" is NOT the same as a cold start. A loading
+# host becomes ready in seconds and is reserved for us — worth re-poking every 5s. A
+# queue-full host's pending queue is full of OTHER work; it won't clear for US on a 5s
+# cadence, and re-poking it just piles up rejected requests (the "slamming a busy host a
+# bunch of times" bug: one race hit the same 503 host 5x while 40 other good hosts sat idle
+# and it won on one of them). So a busy host backs off FAR — contacted once, then only re-tried
+# as a last resort if the race is somehow still running much later. Normally it lands past the
+# deadline and the host is simply dropped from this race (add_rerank already sinks it for the
+# NEXT request). Longer than a typical request budget on purpose.
+BUSY_RETRY = 45
 # Reranker vote lifetimes (seconds), overridable in settings.json. A temporary, expiring
 # reorder on top of the reputation tiers — see brainstorm/reranker.md and rerank_scores().
 RERANK_BUSY_SECS = 1800       # a 503-busy host sinks to the back for ~30 min, recovers on its own
@@ -7363,8 +7373,24 @@ def skip(detail=None):
     return Outcome(V_SKIP, None, "", detail)
 
 
-def retry_later(detail=None):
-    return Outcome(V_RETRY, None, "", detail)
+def retry_later(detail=None, busy=False):
+    # busy=True marks a 503 QUEUE-FULL host (its queue is full of other work), distinct from a
+    # cold "loading model" host (busy=False, reserved for us and ready soon). _requeue_delay backs
+    # the busy one off far so the race stops slamming it — see BUSY_RETRY.
+    return Outcome(V_RETRY, None, "busy" if busy else "", detail)
+
+
+def _requeue_delay(outcome, now, deadline):
+    """When a V_RETRY host should be re-fronted, as an absolute ready-at time — or None to DROP it
+    from this race. A cold/loading host re-fronts fast (WARMING_RETRY): it will be ready in seconds
+    and is reserved for us. A 503 queue-full host (retry_later(busy=True)) re-fronts slowly
+    (BUSY_RETRY): its queue is full of OTHER work and won't clear for us on a 5s cadence, so we
+    contact it once and only retry it as a far-off last resort instead of slamming it. Neither is
+    ever re-queued past the request deadline — past it, the host is dropped and ages out."""
+    if outcome.verdict != V_RETRY:
+        return None
+    ready = now + (BUSY_RETRY if outcome.extra == "busy" else WARMING_RETRY)
+    return ready if ready <= deadline else None
 
 
 def _is_stale_model_format(text):
@@ -7958,14 +7984,14 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
             _log_done(outcome.verdict, detail=outcome.detail, tokens=_tok)
             tally[outcome.verdict] += 1
             if outcome.verdict == V_RETRY:
-                # Alive, just not ready this instant (cold start / busy). Park the host
-                # and come back after WARMING_RETRY — no reputation change, no race loss —
-                # as long as we're still inside the request budget. Past the deadline we
-                # let it go (a genuinely stuck host ages out instead of hanging the race).
-                _now = time.time()
-                if not done.is_set() and _now + WARMING_RETRY <= _deadline:
+                # Alive, just not ready this instant. Park the host and come back — no reputation
+                # change, no race loss. A cold/loading host re-fronts fast; a 503 queue-full host
+                # backs off far so we don't slam it (see _requeue_delay / BUSY_RETRY). None means
+                # the backoff lands past the request budget: drop it, let it age out.
+                _ready = None if done.is_set() else _requeue_delay(outcome, time.time(), _deadline)
+                if _ready is not None:
                     async with iter_lock:
-                        retry_q.append([_now + WARMING_RETRY, item])
+                        retry_q.append([_ready, item])
                 continue
             # defer_good: the submit-then-collect media races win the race at "I'll take
             # it" (a ComfyUI prompt_id), but the job isn't DONE yet — GOOD is recorded by
@@ -9574,7 +9600,7 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
                 # Transient: sink this host to the back of the pool for a while so a slammed
                 # host stops being the constant first pick. Expires on its own, no penalty.
                 add_rerank(host, -1, RERANK_BUSY_SECS)
-                return retry_later(detail)
+                return retry_later(detail, busy=True)   # queue-full: back off far, don't slam it
             # The prompt is bigger than the window this host was LOADED with (LM Studio
             # "exceed_context_size_error", llama.cpp "exceeds the available context",
             # vLLM "maximum context length"). On the OpenAI dialect the window is a
@@ -12144,6 +12170,7 @@ async def handle_dashboard(request):
     html = html.replace("__TIMEOUT__", str(TIMEOUT))
     html = html.replace("__SERVER_COUNT__", f"{len(servers):,}")
     html = html.replace("__DYVA_VERSION__", VERSION)
+    html = html.replace("__START_TS__", str(START_TS))   # seed the settings uptime counter
     html = html.replace("__HOSTS_LOADED__", _hosts_loaded_str())
     # Bake the (non-secret) explore-mode flag into the page so the logo reflects it
     # on load WITHOUT fetching /settings — that endpoint carries secrets and isn't
@@ -14947,7 +14974,7 @@ async def handle_systemone(request):
             return unreachable_host(type(e).__name__)
         if code == 503:                       # alive but busy — park and retry, no penalty
             add_rerank(host, -1, RERANK_BUSY_SECS)   # and sink it to the back for a while
-            return retry_later("busy (HTTP 503)")
+            return retry_later("busy (HTTP 503)", busy=True)   # queue-full: back off far
         if code == 400:
             # A 400 is the Jev API rejecting the REQUEST (bad question schema, missing
             # state, etc.) — the host is fine, so DON'T penalise it (the old `failed()`
@@ -15122,6 +15149,72 @@ def _check_admin(request):
     if _is_admin(request):
         return None
     return web.json_response({"error": "admin password required"}, status=403)
+
+
+# Set by /restart so main() re-execs the process after web.run_app returns, instead of
+# exiting. /shutdown leaves it False (process exits). See _finish_or_reexec.
+_RESTART_REQUESTED = False
+
+
+def _finish_or_reexec(execv=None):
+    """Called once web.run_app() has returned (graceful stop done, listening socket released).
+    If a /restart armed _RESTART_REQUESTED, re-exec the process AS WE WERE LAUNCHED — faithfully,
+    via sys.orig_argv (the real interpreter + flags + entrypoint, whether started as
+    `python -m dyva`, a console script, or a path). The graceful stop already released the bind,
+    so the new image re-binds cleanly (the classic shutdown-then-exec). If nothing armed it, this
+    is a no-op and main() returns normally (a plain shutdown exits). execv is resolved at call
+    time (default os.execv) so a test can observe the relaunch — by passing it, or by patching
+    os.execv — without replacing the test process."""
+    if not _RESTART_REQUESTED:
+        return
+    argv = list(getattr(sys, "orig_argv", None) or ([sys.executable] + sys.argv))
+    log.warning(f"Restarting dyva: re-exec {argv!r}")
+    (execv or os.execv)(argv[0], argv)
+
+
+def _serve_and_maybe_reexec(run, reexec=_finish_or_reexec):
+    """Run the blocking server call, then re-exec if a /restart armed it. THE wiring that
+    shipped broken: aiohttp's web.run_app catches the restart SIGINT (GracefulExit/
+    KeyboardInterrupt) INTERNALLY and RETURNS NORMALLY — it does not re-raise. So the re-exec
+    must happen on run()'s normal-return path, NOT only in an `except` (where it never ran, so
+    /restart just exited the process). A KeyboardInterrupt/SystemExit that does escape run()
+    still re-execs; a startup Exception propagates to the caller and never re-execs (no
+    crash-loop). main() routes its whole run-app control flow through here so this is the code
+    that actually runs, not a parallel copy."""
+    try:
+        run()
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Server exiting by keyboard interrupt")
+    reexec()
+
+
+async def handle_restart(request):
+    """
+    Restart the dyva server process — graceful stop, then re-exec (reloads the source, so it
+    doubles as the deploy button). ADMIN-GATED exactly like /shutdown.
+    ---
+    tags: [UI]
+    summary: POST /restart — stop dyva and re-exec it
+    responses:
+      '200':
+        description: Restarting
+      '403':
+        description: Admin password required
+    """
+    gate = _check_admin(request)
+    if gate:
+        return gate
+    import signal as _signal
+    global _RESTART_REQUESTED
+    _RESTART_REQUESTED = True
+    peer = request.headers.get("X-Forwarded-For") or (request.remote or "?")
+    log.warning(f"Restart requested via dashboard (from {peer}) — stopping dyva to re-exec")
+
+    async def _kill():
+        await asyncio.sleep(0.3)                       # let the 200 flush to the browser first
+        os.kill(os.getpid(), _signal.SIGINT)           # graceful shutdown; main() then re-execs
+    asyncio.ensure_future(_kill())
+    return web.json_response({"ok": True, "msg": "dyva is restarting"})
 
 
 async def handle_shutdown(request):
@@ -15933,11 +16026,20 @@ def _userhash_from_request(request):
 # global demo chats store is untouched. See brainstorm/user-account.md.
 SESSIONS_DB = os.path.join(CACHE_DIR, "sessions.db")
 _sessions_db = None
+# One shared sqlite3 connection (check_same_thread=False) is used from BOTH the event loop
+# (reads) and the executor threads that run the fire-and-forget capture writes. A sqlite3
+# connection is NOT safe for concurrent use across threads — two writes interleaving
+# execute()+commit() lose a row (measured: a saseo burst dropped ~6% of concurrent captures).
+# So every use of the connection — open, read, and write — is serialized under this lock.
+# Reentrant: the _mcp_store_* readers call each other while holding it. See brainstorm/user-account.md.
+_sessions_lock = threading.RLock()
 
 
 def _get_sessions_db():
     global _sessions_db
-    if _sessions_db is None:
+    with _sessions_lock:
+        if _sessions_db is not None:
+            return _sessions_db
         os.makedirs(CACHE_DIR, exist_ok=True)
         db = sqlite3.connect(SESSIONS_DB, check_same_thread=False)
         db.execute("PRAGMA journal_mode=WAL")
@@ -15971,22 +16073,24 @@ def _session_upsert(userhash, affinity_id, title, obj):
     """Store/refresh one context's session. Dedups on (userhash, affinity_id): a second write
     to the same key updates the row in place (and revives it if it was soft-deleted — a new
     turn on a context means it's active again). `created` is preserved; `updated` moves."""
-    db = _get_sessions_db()
     now = time.time()
-    db.execute(
-        "INSERT INTO user_sessions(userhash,affinity_id,title,data,created,updated,deleted) "
-        "VALUES(?,?,?,?,?,?,0) "
-        "ON CONFLICT(userhash,affinity_id) DO UPDATE SET "
-        "title=excluded.title, data=excluded.data, updated=excluded.updated, deleted=0",
-        (userhash, str(affinity_id), title or "",
-         json.dumps(obj, ensure_ascii=False), now, now))
-    db.commit()
+    with _sessions_lock:
+        db = _get_sessions_db()
+        db.execute(
+            "INSERT INTO user_sessions(userhash,affinity_id,title,data,created,updated,deleted) "
+            "VALUES(?,?,?,?,?,?,0) "
+            "ON CONFLICT(userhash,affinity_id) DO UPDATE SET "
+            "title=excluded.title, data=excluded.data, updated=excluded.updated, deleted=0",
+            (userhash, str(affinity_id), title or "",
+             json.dumps(obj, ensure_ascii=False), now, now))
+        db.commit()
 
 
 def _session_get(userhash, affinity_id, include_deleted=False):
-    row = _get_sessions_db().execute(
-        "SELECT data, deleted FROM user_sessions WHERE userhash=? AND affinity_id=?",
-        (userhash, str(affinity_id))).fetchone()
+    with _sessions_lock:
+        row = _get_sessions_db().execute(
+            "SELECT data, deleted FROM user_sessions WHERE userhash=? AND affinity_id=?",
+            (userhash, str(affinity_id))).fetchone()
     if not row or (row[1] and not include_deleted):
         return None
     try:
@@ -15997,17 +16101,19 @@ def _session_get(userhash, affinity_id, include_deleted=False):
 
 def _session_list(userhash):
     """Lightweight per-user list (newest-first), excluding soft-deleted. No message bodies."""
-    return [{"affinity_id": r[0], "title": r[1] or "", "updated": r[2]}
-            for r in _get_sessions_db().execute(
-                "SELECT affinity_id, title, updated FROM user_sessions "
-                "WHERE userhash=? AND deleted=0 ORDER BY updated DESC", (userhash,)).fetchall()]
+    with _sessions_lock:
+        rows = _get_sessions_db().execute(
+            "SELECT affinity_id, title, updated FROM user_sessions "
+            "WHERE userhash=? AND deleted=0 ORDER BY updated DESC", (userhash,)).fetchall()
+    return [{"affinity_id": r[0], "title": r[1] or "", "updated": r[2]} for r in rows]
 
 
 def _session_soft_delete(userhash, affinity_id):
-    db = _get_sessions_db()
-    db.execute("UPDATE user_sessions SET deleted=1 WHERE userhash=? AND affinity_id=?",
-               (userhash, str(affinity_id)))
-    db.commit()
+    with _sessions_lock:
+        db = _get_sessions_db()
+        db.execute("UPDATE user_sessions SET deleted=1 WHERE userhash=? AND affinity_id=?",
+                   (userhash, str(affinity_id)))
+        db.commit()
 
 
 # ---- per-user MCP server store (tools follow the user) ----------------------
@@ -16017,9 +16123,11 @@ def _mcp_store_list(userhash):
     if not userhash:
         return []
     out = []
-    for slug, url, name, tools, sid in _get_sessions_db().execute(
+    with _sessions_lock:
+        rows = _get_sessions_db().execute(
             "SELECT slug, url, name, tools, session_id FROM user_mcp_servers "
-            "WHERE userhash=? AND deleted=0 ORDER BY created", (userhash,)).fetchall():
+            "WHERE userhash=? AND deleted=0 ORDER BY created", (userhash,)).fetchall()
+    for slug, url, name, tools, sid in rows:
         try:
             tl = json.loads(tools) or []
         except (ValueError, TypeError):
@@ -16038,37 +16146,40 @@ def _mcp_store_get(userhash, slug):
 def _mcp_store_upsert(userhash, slug, url, name, tools, session_id):
     """Store/refresh one connected server (revives a soft-deleted row). `tools` is the list of
     {name, wire, description, inputSchema} records."""
-    db = _get_sessions_db()
     now = time.time()
-    db.execute(
-        "INSERT INTO user_mcp_servers(userhash,slug,url,name,tools,session_id,created,updated,deleted) "
-        "VALUES(?,?,?,?,?,?,?,?,0) "
-        "ON CONFLICT(userhash,slug) DO UPDATE SET "
-        "url=excluded.url, name=excluded.name, tools=excluded.tools, "
-        "session_id=excluded.session_id, updated=excluded.updated, deleted=0",
-        (userhash, slug, url, name or url, json.dumps(tools, ensure_ascii=False),
-         session_id or None, now, now))
-    db.commit()
+    with _sessions_lock:
+        db = _get_sessions_db()
+        db.execute(
+            "INSERT INTO user_mcp_servers(userhash,slug,url,name,tools,session_id,created,updated,deleted) "
+            "VALUES(?,?,?,?,?,?,?,?,0) "
+            "ON CONFLICT(userhash,slug) DO UPDATE SET "
+            "url=excluded.url, name=excluded.name, tools=excluded.tools, "
+            "session_id=excluded.session_id, updated=excluded.updated, deleted=0",
+            (userhash, slug, url, name or url, json.dumps(tools, ensure_ascii=False),
+             session_id or None, now, now))
+        db.commit()
 
 
 def _mcp_store_set_session(userhash, slug, session_id):
     """Persist a refreshed Streamable-HTTP session id without rewriting the whole row."""
     if not session_id:
         return
-    db = _get_sessions_db()
-    db.execute("UPDATE user_mcp_servers SET session_id=? WHERE userhash=? AND slug=?",
-               (session_id, userhash, slug))
-    db.commit()
+    with _sessions_lock:
+        db = _get_sessions_db()
+        db.execute("UPDATE user_mcp_servers SET session_id=? WHERE userhash=? AND slug=?",
+                   (session_id, userhash, slug))
+        db.commit()
 
 
 def _mcp_store_delete(userhash, ref):
     """Soft-delete a server by slug, url, or name. Returns the removed server's name, or None."""
     for s in _mcp_store_list(userhash):
         if ref in (s["slug"], s["url"], s["name"]) or ref == s["url"].rstrip("/"):
-            db = _get_sessions_db()
-            db.execute("UPDATE user_mcp_servers SET deleted=1 WHERE userhash=? AND slug=?",
-                       (userhash, s["slug"]))
-            db.commit()
+            with _sessions_lock:
+                db = _get_sessions_db()
+                db.execute("UPDATE user_mcp_servers SET deleted=1 WHERE userhash=? AND slug=?",
+                           (userhash, s["slug"]))
+                db.commit()
             return s["name"]
     return None
 
@@ -16674,9 +16785,11 @@ def _session_corpus(userhash):
     `text` is the flattened conversation (same extractor the global index uses), capped; `hash`
     is over the capped text so change detection matches exactly what was embedded."""
     out = []
-    for aff, title, data in _get_sessions_db().execute(
+    with _sessions_lock:
+        rows = _get_sessions_db().execute(
             "SELECT affinity_id, title, data FROM user_sessions WHERE userhash=? AND deleted=0",
-            (userhash,)).fetchall():
+            (userhash,)).fetchall()
+    for aff, title, data in rows:
         try:
             obj = json.loads(data or "")
         except (ValueError, TypeError):
@@ -26135,6 +26248,7 @@ def make_app():
     swagger.add_get("/guide/syntax", handle_syntax_guide)
     swagger.add_get("/reload-hosts", handle_reload_hosts)
     swagger.add_post("/shutdown", handle_shutdown)
+    swagger.add_post("/restart", handle_restart)
     swagger.add_get("/host-info", handle_host_info)
     swagger.add_post("/host-flag", handle_host_flag)
     swagger.add_get("/retest-host", handle_retest_host)
@@ -26539,7 +26653,9 @@ def main():
 
     except (KeyboardInterrupt, SystemExit):
         log.info("Server exiting by keyboard interrupt")
-        pass
+        # A /restart arms _RESTART_REQUESTED; the SIGINT above was its graceful stop. The bind is
+        # released now, so re-exec into a fresh process (no-op on a plain shutdown — it just exits).
+        _finish_or_reexec()
 
     except Exception as e:
         parser.print_help()
