@@ -26640,7 +26640,15 @@ def main():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        web.run_app(
+        # Route the whole server call through _serve_and_maybe_reexec, NOT a bare try/except. The
+        # restart SIGINT a /restart sends is caught INSIDE web.run_app (aiohttp swallows
+        # GracefulExit/KeyboardInterrupt and returns NORMALLY — it does not re-raise), so the
+        # re-exec must fire on run_app's normal-return path. Putting _finish_or_reexec() only in
+        # an `except` here was the bug: the except never ran, and /restart just exited the process.
+        # A /restart arms _RESTART_REQUESTED; _finish_or_reexec re-execs iff armed (no-op on a
+        # plain shutdown — it just exits). A startup failure still propagates out to the handler
+        # below and never re-execs (no crash-loop).
+        _serve_and_maybe_reexec(lambda: web.run_app(
             app,
             host=hosts,
             port=PORT,
@@ -26651,13 +26659,7 @@ def main():
             access_log_format='%t %a "%r" %s %b "%{Referer}i" "%{User-Agent}i"',
             access_log_class=QuietAccessLogger,
             print=lambda *a: None,
-        )
-
-    except (KeyboardInterrupt, SystemExit):
-        log.info("Server exiting by keyboard interrupt")
-        # A /restart arms _RESTART_REQUESTED; the SIGINT above was its graceful stop. The bind is
-        # released now, so re-exec into a fresh process (no-op on a plain shutdown — it just exits).
-        _finish_or_reexec()
+        ))
 
     except Exception as e:
         parser.print_help()

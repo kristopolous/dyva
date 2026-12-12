@@ -78,48 +78,79 @@ def test_finish_does_not_reexec_on_a_plain_shutdown(monkeypatch):
     assert calls == []
 
 
-# ---- the wiring: WHERE main() calls the re-exec hook relative to web.run_app --------------
-# The feature shipped broken here and the four tests above never caught it, because they test
-# the helper in isolation — not the control flow around the server call. aiohttp's web.run_app
-# catches the SIGINT/GracefulExit INTERNALLY and RETURNS NORMALLY (verified against aiohttp
-# 3.14 source: `except (GracefulExit, KeyboardInterrupt): pass`, then a clean return). So a
-# /restart whose re-exec lived only in main()'s `except KeyboardInterrupt` never fired: run_app
-# returned, main fell through the except, and the process just exited. The Restart button was a
-# Shutdown button. `_serve_and_maybe_reexec(run)` is the extracted control flow; it must reach
-# the re-exec hook on run_app's NORMAL-return path, and must NOT re-exec a startup crash.
+# ---- the wiring: main() must re-exec on web.run_app's NORMAL return -----------------------
+# The feature shipped broken HERE, and the four tests above never caught it because they test
+# the helper in isolation — not that main() actually routes through it. aiohttp's web.run_app
+# catches the restart SIGINT (GracefulExit/KeyboardInterrupt) INTERNALLY and RETURNS NORMALLY
+# (verified against aiohttp 3.14 source: `except (GracefulExit, KeyboardInterrupt): pass`, then
+# a clean return — it does NOT re-raise). The shipped main() re-exec'd only inside
+# `except KeyboardInterrupt`, so on that normal return it never fired: run_app returned, main
+# fell through, the process exited. The Restart button was a Shutdown button.
+#
+# These drive the REAL main() — only its external edges are stubbed (the fd-limit syscall, socks
+# resolution, the banner, the app factory, the blocking server call, and os.execv so the test
+# process is observed, not replaced). The decision under test — does a normal run_app return
+# re-exec when a restart is armed? — runs for real, through _serve_and_maybe_reexec ->
+# _finish_or_reexec -> os.execv. That is what makes these catch "main() isn't wired to the hook",
+# which the isolated helper tests could not.
 
 
-def test_reexec_hook_runs_after_a_graceful_return(monkeypatch):
-    # THE bug guard. run() returning normally is exactly what web.run_app does on the restart
-    # SIGINT. RED when: the hook is reached only on a raised interrupt (the shipped wiring).
-    # VERIFIED by mutation: moving the hook call back inside `except` makes this fail (hook
-    # never runs on a normal return) while the interrupt test below still passes.
-    hits = []
-    dyva._serve_and_maybe_reexec(lambda: None, reexec=lambda: hits.append("reexec"))
-    assert hits == ["reexec"]
+def _run_main(monkeypatch, *, restart_armed, run_app):
+    """Run the real main() with its external edges stubbed. `run_app` stands in for aiohttp's
+    web.run_app (return normally to simulate the SIGINT-swallow, or raise to simulate an escape /
+    a startup crash). Returns the list of (path, argv) os.execv calls main() made."""
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["dyva", "-p", "0"])          # defaults; port 0 = ephemeral
+    monkeypatch.setattr(dyva, "_raise_fd_limit", lambda: None)
+    monkeypatch.setattr(dyva, "_resolve_socks", lambda *a, **k: None)
+    monkeypatch.setattr(dyva, "banner", lambda *a, **k: None)
+    monkeypatch.setattr(dyva, "make_app", lambda: object())        # run_app is stubbed, so unused
+    monkeypatch.setattr(dyva.web, "run_app", run_app)
+    monkeypatch.setattr(os, "execv", lambda path, argv: calls.append((path, argv)))
+    monkeypatch.setattr(dyva, "_RESTART_REQUESTED", restart_armed)
+    _port = dyva.PORT                                              # main() mutates the PORT global
+    try:
+        dyva.main()
+    finally:
+        dyva.PORT = _port
+    return calls
 
 
-def test_reexec_hook_runs_on_a_propagated_interrupt(monkeypatch):
-    # RED when: a KeyboardInterrupt/SystemExit that DOES escape run_app skips the hook — the
-    # restart would be lost on the rare path where the interrupt propagates.
+def test_restart_reexecs_after_web_run_app_returns_normally(monkeypatch):
+    # THE bug guard, end to end through main(). A normal run_app return is exactly what aiohttp
+    # does on the restart SIGINT; with a restart armed, main() must re-exec — faithfully.
+    # RED against the shipped wiring (re-exec only in `except`, so the normal return skipped it).
+    calls = _run_main(monkeypatch, restart_armed=True, run_app=lambda *a, **k: None)
+    assert len(calls) == 1
+    path, argv = calls[0]
+    assert argv[0] == path                        # execv(path, argv) convention
+    assert list(argv) == list(sys.orig_argv)      # relaunched exactly as we were started
+
+
+def test_plain_shutdown_through_main_does_not_reexec(monkeypatch):
+    # /shutdown leaves _RESTART_REQUESTED False; run_app returns the same way, but main() must
+    # NOT re-exec — otherwise every shutdown becomes a restart and dyva can never be stopped.
+    calls = _run_main(monkeypatch, restart_armed=False, run_app=lambda *a, **k: None)
+    assert calls == []
+
+
+def test_restart_reexecs_on_a_propagated_interrupt(monkeypatch):
+    # If a KeyboardInterrupt/SystemExit DOES escape web.run_app (the rarer path), main() must
+    # still re-exec when armed — the hook can't live only on the normal-return path either.
     for exc in (KeyboardInterrupt, SystemExit):
-        hits = []
-        def run():
-            raise exc()
-        dyva._serve_and_maybe_reexec(run, reexec=lambda: hits.append("reexec"))
-        assert hits == ["reexec"]
+        def run(*a, _e=exc, **k):
+            raise _e()
+        calls = _run_main(monkeypatch, restart_armed=True, run_app=run)
+        assert len(calls) == 1, f"{exc.__name__} escaping run_app must still re-exec"
 
 
-def test_startup_crash_propagates_and_never_reexecs(monkeypatch):
-    # RED when: a startup failure is swallowed, or (worse) triggers a re-exec — which would
-    # spin a crash-loop of re-execs instead of printing the error and exiting once.
-    hits = []
-    def run():
-        raise ValueError("port already in use")
-    import pytest
-    with pytest.raises(ValueError):
-        dyva._serve_and_maybe_reexec(run, reexec=lambda: hits.append("reexec"))
-    assert hits == []
+def test_startup_crash_through_main_never_reexecs(monkeypatch):
+    # A startup failure (e.g. the port is in use) must propagate to main()'s error handler —
+    # printed once, no re-exec — never a crash-loop of relaunches, even with a restart armed.
+    def run(*a, **k):
+        raise OSError("address already in use")
+    calls = _run_main(monkeypatch, restart_armed=True, run_app=run)
+    assert calls == []
 
 
 if __name__ == "__main__":
