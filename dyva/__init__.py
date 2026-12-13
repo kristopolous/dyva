@@ -18242,25 +18242,58 @@ def _mcp_prepare(body):
     return url, rpc, hdrs
 
 
+def _first_jsonrpc(chunks):
+    """From candidate text chunks, return the JSON-RPC RESPONSE object, tolerating junk on the
+    wire. Each chunk is decoded with raw_decode (so a complete object followed by trailing bytes
+    — a streamed notification, an NDJSON tail, a keepalive — still decodes, where strict loads
+    would raise "Extra data"). We prefer an actual response (carries result/error), then anything
+    with an id (a response, never a bare notification), then the first thing that decoded at all.
+    Returns None when nothing decoded."""
+    dec = json.JSONDecoder()
+    objs = []
+    for ch in chunks:
+        ch = (ch or "").strip()
+        if not ch:
+            continue
+        try:
+            obj, _ = dec.raw_decode(ch)
+        except Exception:
+            continue
+        objs.append(obj)
+    for o in objs:
+        if isinstance(o, dict) and ("result" in o or "error" in o):
+            return o
+    for o in objs:
+        if isinstance(o, dict) and "id" in o:
+            return o
+    return objs[0] if objs else None
+
+
 def _mcp_parse_response(ctype, text):
-    """Pull the JSON-RPC response object out of an MCP Streamable-HTTP reply — either a
-    plain application/json body or a text/event-stream whose reply arrives as a `data:`
-    event. Raises ComfyError when the body is neither."""
+    """Pull the JSON-RPC response object out of an MCP Streamable-HTTP reply — either a plain
+    application/json body or a text/event-stream whose reply arrives as a `data:` event. Both
+    shapes can carry extra frames around the one reply (a ping event, a streamed notification, a
+    keepalive, an NDJSON tail), so we don't demand that the whole body be one JSON value: we find
+    the response frame. Raises ComfyError when nothing JSON-RPC-shaped is in the body."""
     ctype = (ctype or "").lower()
     text = text or ""
     if "text/event-stream" in ctype or text.lstrip().startswith(("event:", "data:")):
-        data = "\n".join(ln[5:].lstrip() for ln in text.splitlines()
-                         if ln.startswith("data:")).strip()
-        if not data:
-            raise ComfyError("empty MCP event stream")
-        try:
-            return json.loads(data)
-        except Exception:
-            raise ComfyError("MCP event stream was not JSON")
-    try:
-        return json.loads(text)
-    except Exception:
+        # SSE: events are separated by blank lines; within an event, concatenate its `data:`
+        # lines. Each event is a candidate frame; _first_jsonrpc picks the actual reply.
+        frames = []
+        for ev in re.split(r"\n[ \t]*\n", text):
+            data = "\n".join(ln[5:].lstrip() for ln in ev.splitlines() if ln.startswith("data:"))
+            if data.strip():
+                frames.append(data)
+        obj = _first_jsonrpc(frames)
+        if obj is None:
+            raise ComfyError("empty MCP event stream" if not frames
+                             else "MCP event stream was not JSON")
+        return obj
+    obj = _first_jsonrpc([text])
+    if obj is None:
         raise ComfyError(f"MCP server returned non-JSON: {text[:120]}")
+    return obj
 
 
 async def _mcp_fetch(session, url, rpc, headers=None):

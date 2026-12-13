@@ -105,6 +105,31 @@ def test_parse_rejects_non_json():
         pass
 
 
+def test_parse_json_reply_with_trailing_bytes():
+    # The Product Hunt failure: a COMPLETE JSON-RPC reply followed by more bytes on the wire
+    # (a streamed notification / keepalive), served without an event-stream content-type. The
+    # whole body isn't a single JSON value, so a strict json.loads raises "Extra data" and we
+    # used to reject a perfectly good reply as "non-JSON". We must take the first complete object.
+    body = ('{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_my_account"}]}}\n'
+            '{"jsonrpc":"2.0","method":"notifications/message","params":{}}\n')
+    out = dyva._mcp_parse_response("application/json", body)
+    assert out["result"]["tools"][0]["name"] == "get_my_account"
+
+
+def test_parse_sse_skips_ping_frame_before_reply():
+    # A multi-event SSE stream: a ping/keepalive event arrives before the JSON-RPC reply event.
+    # Concatenating every `data:` line and parsing the lot is not valid JSON; we must locate the
+    # frame that is the actual response (the one carrying result/error), not the first data line.
+    body = ("event: ping\n"
+            'data: {"type":"ping"}\n'
+            "\n"
+            "event: message\n"
+            'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_my_account"}]}}\n'
+            "\n")
+    out = dyva._mcp_parse_response("text/event-stream", body)
+    assert out["result"]["tools"][0]["name"] == "get_my_account"
+
+
 # ---- _mcp_fetch : the server-side JSON-RPC round-trip -----------------------
 import asyncio                                                        # noqa: E402
 import json as _json                                                 # noqa: E402

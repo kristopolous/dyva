@@ -17,6 +17,7 @@ shipped have graduated out of here (into the code and `docs/`).
 | [dumb-gateway-split.md](dumb-gateway-split.md) | idea | split dyva into a dumb host-racing gateway + a light app tier that owns chat features & detachable jobs |
 | [skip-to-next-host.md](skip-to-next-host.md) | designed | restore the per-worker "skip" control — abandon a stalled host for the next, connection never dropped, partial toolcalls truncated to invalid |
 | [auth-required-hosts.md](auth-required-hosts.md) | idea | recognize 401 "API token required" (LM Studio/Bearer) and quarantine the host instead of re-racing it |
+| [mcp-oauth-connect.md](mcp-oauth-connect.md) | designed | let dyva log in to OAuth-gated MCP servers (Product Hunt first) as a public OAuth client — consent is the only control, zero safeguards |
 | [self-update-tab.md](self-update-tab.md) | designed, knobs open | a tab of packaged updater-agents that refresh web-sourced reference data (pricing, evals…) over dyva's own pool, feeding **alias routes** (`=image-edit`) |
 
 Status legend: **designed** = written down, ready to build, not built · **parked** =
@@ -161,3 +162,24 @@ and quarantine the host (per-host — the token gates the whole server), same ad
 shape as `UNREACHABLE`, so routing stops offering it. Open: how dyva classes a 401 today
 (it's clearly retryable now), and whether to reuse `UNREACHABLE_KEY` or a dedicated reversible
 `AUTH_WALL` marker.
+
+---
+
+## Theme 6 — hosts we *can* use by logging in (authenticated MCP)
+
+The flip side of Theme 5. Not a dead-end 401 to quarantine, but a server we could use if the
+user chose to log in — and the whole question is how dyva holds a token without growing a
+security model it doesn't want.
+
+### [mcp-oauth-connect.md](mcp-oauth-connect.md) — designed, not built
+A remote **MCP** server (Product Hunt) whose discovery is public but whose tool *calls* are
+OAuth-gated. dyva would connect as a public OAuth client and hold the user's access token per
+userhash. Governing decision: this grows **no** security model — login is wrapped in a verbatim
+"dyva is not meant to be secure" consent block listing the server's real functions, and that
+consent is the *only* control (no expiry, no auto-wipe, no global deauth, keep the refresh token;
+the one revocation is the user-only `__dyva_auth__:list|clear` directive, plus `/auth` /
+`/clear-auth`). OAuth is **lazy** — triggered by a 401 / `_meta` auth signal on a gated call,
+never on connect, so public discovery keeps working untouched. PH was probed live; the full
+discovery chain (PRM → AS metadata, DCR, S256, refresh tokens) is captured in the note. One real
+open unknown: deriving the external HTTPS `redirect_uri` from the proxy headers behind
+`9ol.es/11434`, not the bind address.
