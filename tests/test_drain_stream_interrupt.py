@@ -94,6 +94,52 @@ def test_no_signal_drains_to_done():
     assert data.get("done") is True
 
 
+def test_buffered_drain_taps_content_for_the_peek():
+    # The Jobs-view bug: _drain_stream assembled the whole answer but tapped NOTHING for the
+    # live peek, so a stream:false request showed no "what's coming through" even though dyva
+    # streams the generation from the host internally. It must feed _worker_peek like the
+    # committed-stream pump (_pump_stream.accum) does. RED before the fix (no 'peek' key, no
+    # last_token stamp).
+    wid = "wd_peek"
+    dyva._workers[wid] = {"wid": wid, "model": "qwen4", "started": dyva.time.time(),
+                          "stop": lambda: None, "skip": lambda: None, "done": None}
+    try:
+        lines = [_line({"message": {"content": "Hello "}, "done": False}),
+                 _line({"message": {"content": "world"}, "done": False}),
+                 _line({"message": {"content": ""}, "done": True, "done_reason": "stop"})]
+        _d, outcome = asyncio.run(dyva._drain_stream(_Upstream(lines), None, False, "qwen4", wid=wid))
+        assert outcome == "done"
+        w = dyva._workers[wid]
+        assert "Hello world" in (w.get("peek") or "")   # content tapped for the live peek
+        assert w.get("last_token") is not None           # last-token stamped -> reads as live
+    finally:
+        dyva._workers.pop(wid, None)
+
+
+def test_buffered_drain_pushes_a_live_snapshot(monkeypatch):
+    # The other half: the buffered drain never pushed a worker snapshot NOR set the running
+    # phase, so the card sat on its last 'finding' state (blue) for the whole generation and
+    # the already-latched green run-bar only reached the client at unregister. It must mark
+    # the running phase and broadcast once at drain start, like _pump_stream. RED before the
+    # fix (no broadcast during the drain, phase never set to 'generating').
+    pushes = []
+    async def _spy():
+        pushes.append(1)
+    monkeypatch.setattr(dyva, "_broadcast_workers", _spy)
+    wid = "wd_push"
+    dyva._workers[wid] = {"wid": wid, "model": "qwen4", "started": dyva.time.time(),
+                          "stop": lambda: None, "skip": lambda: None, "done": None}
+    try:
+        lines = [_line({"message": {"content": "hi"}, "done": False}),
+                 _line({"message": {"content": ""}, "done": True, "done_reason": "stop"})]
+        _d, outcome = asyncio.run(dyva._drain_stream(_Upstream(lines), None, False, "qwen4", wid=wid))
+        assert outcome == "done"
+        assert pushes, "the Jobs view got no live snapshot during the buffered drain"
+        assert dyva._workers[wid].get("phase") == "generating"
+    finally:
+        dyva._workers.pop(wid, None)
+
+
 def test_silent_host_reports_stalled(monkeypatch):
     # A fully silent upstream (readline never returns within TIMEOUT) -> 'stalled', not a hang.
     monkeypatch.setattr(dyva, "TIMEOUT", 0.05)

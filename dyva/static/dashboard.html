@@ -2034,6 +2034,7 @@ body.dragging-image .hist-item{cursor:grabbing}
 <label class="setting"><span class="setting-text"><span class="setting-name">Strip after hosts tried</span><small class="setting-help">Trip the strip once this many hosts have been tried without placing the request. <b>0 = off</b> (don't trip on host count). Default 100.</small></span><input type="number" id="setStripAfterHosts" min="0" max="100000" step="1"></label>
 <label class="setting"><span class="setting-text"><span class="setting-name">Strip after search time (s)</span><small class="setting-help">Trip the strip once the host search has run this many seconds without placing. <b>0 = off</b> (don't trip on time). Whichever trigger fires first wins. Default 1200 (20&nbsp;min).</small></span><input type="number" id="setStripAfterSecs" min="0" max="86400" step="1"></label>
 <label class="setting"><span class="setting-text"><span class="setting-name">Keep last tool results</span><small class="setting-help">How many of the most-recent tool results stay whole when stripping &mdash; the model keeps its latest context; only older outputs become the stub. Default 3.</small></span><input type="number" id="setStripKeepLast" min="0" max="1000" step="1"></label>
+<label class="setting"><span class="setting-text"><span class="setting-name">Compaction nudge over (tokens)</span><small class="setting-help">Opportunistic compaction. When a request's prompt is at least this many tokens <b>and</b> it declares tools, dyva asks a model &mdash; shown only the tool list, not the giant prompt &mdash; whether any of those tools compacts the conversation, and if so hands that tool-call back as the response so the client runs it and self-compacts. dyva executes nothing. Catches the case where the model has a compaction tool but never calls it as it drives into the context wall. <b>0 = off</b> (default); set it to your own wall (e.g. 100000). Needs a tools-declaring client that exposes a compaction tool.</small></span><input type="number" id="setCompactNudgeTokens" min="0" max="100000000" step="1000"></label>
 <div class="settings-actions"><span class="settings-status"></span><button type="button" class="settings-save">Save</button></div>
 </div>
 <div class="settings-card">
@@ -7249,11 +7250,24 @@ function _blobToScaledB64(blob,maxDim,q){
 function _htmlToPngB64(html){
   return new Promise(function(resolve,reject){
     var W=960,H=720;
-    var body=String(html||'').replace(/<script[\s\S]*?<\/script>/gi,'');   // inert anyway; drop so the SVG parses
+    // The model writes HTML5 (void tags like <meta>/<br>, a <!doctype>, bare &), but a
+    // <foreignObject> inside an <img>-loaded SVG is parsed as XML, where every one of
+    // those is a hard parse error -> the <img> fires onerror -> the misleading
+    // "not well-formed" message below, on essentially EVERY real document. Round-trip
+    // through the browser's own HTML parser and re-serialize as XML so void tags
+    // self-close, entities escape and the <head> <style> is kept. Built-in
+    // (DOMParser/XMLSerializer) — still no library and no server.
+    var xml;
+    try{
+      var doc=new DOMParser().parseFromString(String(html||''),'text/html');
+      var sc=doc.querySelectorAll('script');   // page scripts don't run in an <img> anyway
+      for(var i=sc.length;i--;) sc[i].remove();
+      doc.documentElement.setAttribute('style',
+        'background:#fff;color:#000;width:'+W+'px;height:'+H+'px;overflow:hidden;margin:0');
+      xml=new XMLSerializer().serializeToString(doc.documentElement);   // well-formed XHTML
+    }catch(e){ reject(new Error('the document markup could not be prepared for capture')); return; }
     var svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+W+'" height="'+H+'">'
-      +'<foreignObject width="100%" height="100%">'
-      +'<div xmlns="http://www.w3.org/1999/xhtml" style="background:#fff;color:#000;width:'+W+'px;height:'+H+'px;overflow:hidden">'
-      +body+'</div></foreignObject></svg>';
+      +'<foreignObject width="100%" height="100%">'+xml+'</foreignObject></svg>';
     var img=new Image();
     img.onload=function(){
       try{
@@ -7270,7 +7284,7 @@ function _htmlToPngB64(html){
         resolve(durl.slice(durl.indexOf('base64,')+7));
       }catch(e){reject(new Error('the document uses cross-origin images or markup the built-in capture cannot rasterize'));}
     };
-    img.onerror=function(){reject(new Error('the document markup is not well-formed enough to render as an image'));};
+    img.onerror=function(){reject(new Error('this browser could not rasterize the document (foreignObject capture failed)'));};
     img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
   });
 }
@@ -11591,6 +11605,7 @@ function populateSettings(s){
   document.getElementById('setStripAfterHosts').value=('strip_after_hosts' in s)?s.strip_after_hosts:100;
   document.getElementById('setStripAfterSecs').value=('strip_after_secs' in s)?s.strip_after_secs:1200;
   document.getElementById('setStripKeepLast').value=('strip_keep_last' in s)?s.strip_keep_last:3;
+  document.getElementById('setCompactNudgeTokens').value=('compact_nudge_tokens' in s)?s.compact_nudge_tokens:0;
   document.getElementById('setFanout').value=s.fanout;
   document.getElementById('setHedge').value=('hedge_delay' in s)?s.hedge_delay:30;
   document.getElementById('setRepCacheTtl').value=('reputation_cache_ttl' in s)?s.reputation_cache_ttl:5;
@@ -11750,6 +11765,7 @@ function saveSettings(){
     strip_after_hosts:parseInt(document.getElementById('setStripAfterHosts').value,10),
     strip_after_secs:parseInt(document.getElementById('setStripAfterSecs').value,10),
     strip_keep_last:parseInt(document.getElementById('setStripKeepLast').value,10),
+    compact_nudge_tokens:parseInt(document.getElementById('setCompactNudgeTokens').value,10),
     fanout:parseInt(document.getElementById('setFanout').value,10),
     hedge_delay:parseInt(document.getElementById('setHedge').value,10),
     reputation_cache_ttl:parseFloat(document.getElementById('setRepCacheTtl').value),
@@ -11794,6 +11810,7 @@ function saveSettings(){
   if(isNaN(body.strip_after_hosts)||body.strip_after_hosts<0)delete body.strip_after_hosts;   // 0 = off
   if(isNaN(body.strip_after_secs)||body.strip_after_secs<0)delete body.strip_after_secs;       // 0 = off
   if(isNaN(body.strip_keep_last)||body.strip_keep_last<0)delete body.strip_keep_last;
+  if(isNaN(body.compact_nudge_tokens)||body.compact_nudge_tokens<0)delete body.compact_nudge_tokens;   // 0 = off
   if(isNaN(body.min_count)||body.min_count<1)delete body.min_count;   // at-least-N-hosts: 1 = show all, 0 is meaningless
   // Only send admin_pw when the operator typed a new one (blank = keep current).
   var newPw=document.getElementById('setAdminPw').value;
@@ -11825,6 +11842,7 @@ function saveSettings(){
   document.getElementById('setStripAfterHosts').value=('strip_after_hosts' in s)?s.strip_after_hosts:100;
   document.getElementById('setStripAfterSecs').value=('strip_after_secs' in s)?s.strip_after_secs:1200;
   document.getElementById('setStripKeepLast').value=('strip_keep_last' in s)?s.strip_keep_last:3;
+  document.getElementById('setCompactNudgeTokens').value=('compact_nudge_tokens' in s)?s.compact_nudge_tokens:0;
   document.getElementById('setFanout').value=s.fanout;
       document.getElementById('setHedge').value=('hedge_delay' in s)?s.hedge_delay:30;
       document.getElementById('setRepCacheTtl').value=('reputation_cache_ttl' in s)?s.reputation_cache_ttl:5;

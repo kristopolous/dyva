@@ -1,137 +1,128 @@
-# Oversized-Prompt Client-Compaction Nudge (Hail Mary)
+# Oversized-Prompt Client-Compaction Nudge
 
-**Status:** PARKED — brainstorm capture, 2026-10-19. Not scheduled, no code to be
-written from this today. This is a design discussion recorded so the idea isn't
-lost; several questions are deliberately left open.
+**Status:** BUILT 2026-12-12 (uncommitted; needs a restart to go live), was PARKED
+2026-10-19. The old parked discussion is folded in below under "History / open questions
+resolved" so the reasoning isn't lost. Code: `COMPACT_NUDGE_TOKENS`, `_compaction_nudge` /
+`_pick_compaction_tool` / `_compaction_response` / `_declared_tool_names` in
+`dyva/__init__.py`, wired into `_proxy_chat`; setting in the Runaway-context card; tests in
+`tests/test_compaction_nudge.py`.
 
-**One-liner:** when a prompt is too large for any reachable host, make one
-last-ditch attempt to get the *client* to shrink its own context — by letting a
-model pick one of the client's own declared tools and forwarding that tool-call
-back as the response.
+**One-liner:** when a request's prompt crosses a user-set size threshold, dyva asks a
+cheap decision model — given only the client's declared `tools` — to call the client's
+own compaction tool, and forwards that tool-call back as the response. The client's
+harness runs it, self-compacts, and resends a smaller request. dyva executes nothing and
+touches no history: it just makes the compaction call the model should have made but
+never does.
 
 ---
 
-## Problem
+## Why the model won't do it itself (the real motivation)
 
-dyva routes to an unobservable fleet of discovered hosts. When a client (e.g.
-opencode) lets its conversation balloon — the case that prompted this was a
-~230k-token prompt with `max_tokens: 32000` against `qwen3.8` — almost nothing in
-the pool can both *fit* the prompt and *prefill* it quickly:
+Some harnesses expose compaction as a model-callable tool (auto-compaction), but the
+model almost never calls it on its own — even when it's clearly driving toward the
+context wall. Models don't get optimized for opportunistic compaction: nobody runs evals
+on hardware capped at ~100k context, or in harnesses that can compact, so there's no
+training signal for "you're about to overflow, compact now." The capability is present
+and unused. dyva stands in for the missing instinct.
 
-- vllm / llama.cpp hosts reject instantly (`request (N tokens) exceeds the
-  available context size`), which is fast but useless;
-- ollama hosts (the majority, `:11434`) can't cleanly reject an oversized prompt,
-  so they accept it and grind — "connected, no answer in 40–100s" — eating the
-  full prompt-scaled budget (`_slow_timeout` → up to `TIMEOUT_MAX`);
-- the search churns and eventually gives up with nothing to show.
+## The symptom this fixes
 
-dyva **cannot** shrink the client's context — that content belongs to the client.
-But the request carries the client's declared `tools`. The idea is to use them.
+A client (opencode-style) lets its conversation balloon — e.g. a 536k-token prompt for
+`qwen3.8`. Almost nothing in the discovered pool can fit it:
+- vllm / llama.cpp reject instantly (`request (N tokens) exceeds the available context
+  size`) — fast but useless;
+- ollama hosts (the `:11434` majority) can't cleanly reject, so they accept and grind;
+- the race churns and gives up with **"no host"** after minutes (seen live: 3-4 min,
+  then nothing). The user ate the dead time and got no answer.
 
-Context-hacking the client's history is explicitly **out of scope** (owner call,
-2026-10-19). This doc is only about the last-ditch *nudge*, not about dyva
-managing anyone's context.
+## Mechanism (settled)
 
-## The idea (mechanism)
+1. **Trigger — a user setting.** A prompt-token threshold, **`0 = off` by default**,
+   living in the **"Runaway context"** settings card in the dashboard
+   (`dyva/static/dashboard.html` ~2030, beside "Strip after hosts tried / after search
+   time / keep last tool results"). It is just one more number in that section. The user
+   owns it because they're the one who knows where their wall is — their hardware, their
+   harness. **Proactive on size**: fires when the estimated prompt
+   (`_estimate_prompt_tokens`) crosses the threshold, *before* the fruitless search, so
+   the dead minutes never happen.
+2. **Detection — a decision-model pick, tool-list only.** When a request is
+   over-threshold and carries `tools`, dyva sends a tiny probe to a fast decision host:
+   **just the tool schemas** plus an engineered prompt — roughly *"If any of these tools
+   compacts or reduces the conversation context, call it now. Otherwise do nothing."* The
+   probe never sees the oversized context, so it places on any fast host even though the
+   real request fits nowhere. Model picks the tool, or abstains. (A model, not a regex:
+   "which of these third-party tools reduces context" is fuzzy judgment over a catalogue
+   dyva has never seen — the same thing dyva already delegates to decision models.
+   Inference is plentiful and beats PCRE at reading intent from an unseen tool catalog.)
+3. **Action — forward the tool-call, don't execute.** If the model calls a compaction
+   tool, dyva returns that tool-call as the assistant response to the original request,
+   well-formed and dialect-correct (`finish_reason: tool_calls`, right shape for the
+   request's OpenAI / Ollama / Anthropic dialect). The client's harness runs the tool,
+   self-compacts, and resends a smaller request on its own. dyva does nothing further.
+4. **Fallback.** Model abstains, or the request declared no tools → normal behavior
+   (race it; honest overflow if nothing fits). No compaction tool means no nudge, by
+   construction.
 
-Triggered only in the corner we'd otherwise lose (see gating):
+## Footgun — resolved to the constrained-selector stance
 
-1. **Snip the payload.** Drop the oversized conversation. Keep the client's
-   declared `tools`.
-2. **Ask a model, cheaply.** Send a tiny synthetic prompt to any fast host:
-   roughly *"The user is trying to send a message that's too large for your
-   context window. Here are the tools you're allowed to run. If any of them would
-   reduce the context and let the request succeed, call it now."* plus the tool
-   schemas.
-3. **Model emits a tool-call** selecting one of the client's own tools.
-4. **Forward it back to the client** as the assistant response to the original
-   request.
-5. **Stop there.** If the client happens to run that tool and self-compacts, it
-   will resend a smaller request on its own. dyva does nothing further.
+The parked risk: a model told "pick a tool to reduce context" could pick something
+destructive (`bash rm`, `delete_files`) and the client would execute it. Chosen stance
+(was stance 1 of 3): **constrained selector + abstain.** The probe prompt is engineered
+to call ONLY a tool that plainly compacts/reduces the conversation, and to return nothing
+when unsure; an abstain falls through to the honest overflow path. Two things shrink the
+blast radius further now that the design is concrete:
+- dyva only ever emits a tool the **client itself declared** — so whatever it forwards is
+  something the user's own harness already authorized and knows how to run.
+- the user **opted in** by setting the threshold above 0; off by default.
 
-dyva is a *nudge*, not a fixer: it never executes anything, never edits the
-client's history. It just hands back a well-formed tool-call and hopes the client
-does something useful with it.
+## Where it sits among the existing levers
 
-## Why an LLM picks the tool, not a regex
+- **This nudge** = client-side, earlier, proactive on prompt size: hand the client's own
+  compaction tool-call back so the client shrinks itself.
+- **Strip-tool-output clamp** (already built, `STRIP_*`, `_strip_tool_output`,
+  `brainstorm/strip-tool-output-on-search-failure.md`) = dyva-side, last-ditch, tripped by
+  search *failure* (100 hosts / 1200s). Stays as-is. It only helps when the bloat is in
+  tool *outputs*; a 536k conversation of pasted content is untouched by it — which is part
+  of why this nudge is wanted.
+- **Honest overflow error** (the parked note's "simpler adjacent lever"): surface the real
+  `exceeds the available context size` once nothing can fit, so a client's native
+  compact-and-retry fires. Still worth doing independently; it's the natural fallback when
+  the nudge abstains. (Respect the standing rule: no stopwatch/host cap bolted onto the
+  race — "can't fit" is decided by candidate/ctx-limit knowledge, not a timer.)
 
-"Which of these tools, if any, would reduce the context window?" is a fuzzy
-judgment over arbitrary third-party tool names + descriptions. That is exactly
-what dyva already delegates to models everywhere (the node-classifier, the
-`/v1/systemone` decision models) rather than to pattern matching.
+## Build sketch (not a task list — the shape)
 
-Owner's framing (2026-10-19): **inference is plentiful — not top-shelf, but better
-than PCRE.** A decision-model call costs dyva almost nothing and out-guesses any
-hand-written pattern at reading intent from a tool catalogue it has never seen.
-So selection is a decision-model call, sized and routed like any other small
-probe.
+- **Setting:** one number in the Runaway-context card (`setCompactNudgeTokens`-style id,
+  `0 = off`), wired through the same settings save/load path as the `setStrip*` knobs; a
+  matching module-level default (beside `STRIP_*`) and inclusion in the settings schema.
+- **Trigger point:** in the chat-completions / messages handler, after `_estimate_prompt_tokens`
+  / `_stash_want_ctx` and before the race commits — if over threshold and `tools` present,
+  run the probe.
+- **Probe:** reuse the decision-model path (the `/v1/systemone`-style small-model call) with
+  a payload of just the tool schemas + the compaction prompt; parse a tool-call out of the
+  reply (or abstain).
+- **Emit:** build a `finish_reason: tool_calls` response carrying the picked tool-call,
+  rendered in the request's dialect (reuse the existing chat-shape / to_openai / to_anthropic
+  converters). Account/short-circuit so the worker view reads as a resolved turn, not a
+  fruitless search.
+- **No JS test harness** for the dashboard knob (pytest covers `dyva/__init__.py` only); the
+  server-side trigger/probe/emit is TDD-able with fake sessions like the other race tests.
 
-## Trigger gating
+---
 
-All three, so this never fires on an ordinary request:
+## History / open questions resolved
 
-- **Large context only** — prompt over ~50k tokens (`_estimate_prompt_tokens`).
-- **After a long fruitless search** — on the order of ~10 min, i.e. the request
-  has genuinely failed to place anywhere, not merely "slow".
-- **On a user flag** — a manual signal, not automatic. (Fits the existing
-  thumbs-down / flag affordance; exact wiring TBD.)
-
-Rarity is a feature: the whole value is in a corner, and the blast radius is
-small because it almost never runs.
-
-## The footgun (unresolved)
-
-An LLM picks the tool-call and dyva blind-forwards it to a client that will
-**execute** it. The model has no true notion of "reduce the context window," so it
-could pick something destructive — "to reduce context I'll call `bash` with `rm`"
-or `delete_files` — and the client runs it. That turns a stuck request into
-arbitrary tool execution on the user's machine. This is the "shot the footgun at
-foot" risk; it is the central open question, not a settled part of the design.
-
-Candidate stances (pick later):
-
-1. **Constrained selector + abstain.** Instruct the decision model to pick ONLY a
-   tool that plainly compacts/reduces context, and to return nothing if unsure.
-   On abstain, fall back to the honest overflow error (below). No human in the
-   loop; leans on the model's judgment + a conservative prompt.
-2. **Surface the pick, user confirms.** A user flag already triggered this, so
-   show the chosen tool-call and forward only on their OK. Safest against
-   destructive picks; needs a confirmation path and a human present.
-3. **Accept the risk.** Gated, user-flagged Hail Mary; forward whatever the model
-   picks. Simplest; worst tail.
-
-## Load-bearing assumption (verify before ever building)
-
-The trick only nets a *reduction* if the client exposes a tool whose effect is to
-shrink its own context. Most agent tools (read, edit, bash, grep) *add* to the
-conversation — the client appends the tool result and resends *bigger*. Many
-clients do compaction as an internal step keyed on an overflow error, **not** as a
-model-callable tool.
-
-**Open fact to check:** does opencode (or whichever client) actually declare a
-context-reducing tool in its `tools` array? If not, this trick cannot net-help for
-that client no matter how clean the plumbing — and the simpler lever below is the
-only thing that would.
-
-## Simpler adjacent lever (not a Hail Mary)
-
-When a prompt provably can't fit anywhere, **fail fast with the real
-context-overflow error** (`request (N tokens) exceeds the available context size`)
-instead of searching for ~10 min. Agentic clients commonly have native
-"context too big → compact → retry" handling keyed on *that* error; today dyva
-swallows it and keeps racing, so the client never gets the signal it already knows
-how to act on. Surfacing it is safe, simple, and triggers the same self-compaction
-through the front door. Worth considering independently of the Hail Mary.
-
-Caveat: respect the standing rule — **no time/host caps bolted onto the race.**
-"Fail fast" here means "return the overflow error once we can show nothing fits,"
-decided by candidate/ctx-limit knowledge, not a stopwatch on the race.
-
-## When to revisit
-
-- A client we care about is confirmed to expose a model-callable compaction tool.
-- The oversized-prompt corner stops being a once-in-a-while opencode hiccup and
-  becomes common enough to be worth the footgun-mitigation work.
-
-Until then: parked. The honest-overflow-error lever is the cheaper thing to reach
-for first if this corner starts to hurt.
+The 2026-10-19 parked version left these open; the 2026-12-12 conversation settled them:
+- **Trigger** — was "big ctx + ~10 min search + a manual user flag." Now: a single
+  **user-set size threshold**, proactive, no flag, no timer. The user sets their own wall.
+- **Execute vs nudge** — confirmed **nudge only**: dyva emits the client's tool-call and the
+  client executes. dyva never runs anything and never edits history. (dyva summarizing the
+  context itself stays out of scope; the strip clamp is the only dyva-side edit, and it's a
+  separate lever.)
+- **Selection** — confirmed **decision-model pick**, fed **only the tool list** (no context
+  window needed), abstain when there's no compaction tool.
+- **Footgun** — resolved to constrained-selector + abstain, bounded to client-declared tools.
+- **Load-bearing assumption still true:** the nudge only nets a win if the client exposes a
+  model-callable compaction tool. Many harnesses do (auto-compaction); where one doesn't, the
+  model abstains and we fall back to the honest overflow error. Worth a quick confirm of which
+  real clients (opencode et al.) declare such a tool before leaning on it in the wild.

@@ -493,6 +493,13 @@ STRIP_AFTER_SECS = 1200       # seconds searched before a strip trips (0 = don't
 STRIP_KEEP_LAST = 3           # most-recent tool results left whole
 STRIP_TOOL_STUB = "[output stripped]"
 
+# Opportunistic compaction nudge: once a request's prompt crosses this many tokens AND the
+# request declares tools, ask a decision model (fed ONLY the tool list) to call the client's
+# own compaction tool, and forward that tool-call back as the response so the client's harness
+# runs it and self-compacts. dyva executes nothing. 0 = off (default). A user setting in the
+# Runaway-context card. See brainstorm/oversized-prompt-client-compaction-nudge.md.
+COMPACT_NUDGE_TOKENS = 0
+
 
 def _strip_tool_output(messages, keep_last):
     """Shrink older tool-call OUTPUT in place, keeping message structure and ids.
@@ -866,7 +873,7 @@ def model_modalities(model):
 def load_settings():
     """Apply persisted runtime settings (workers/timeout/min_count/local) over
     the CLI defaults, so changes made in the dashboard survive restarts."""
-    global WORKER_COUNT, TIMEOUT, MIN_COUNT, ADMIN_PW, _LOCAL, MODEL_LIST, MODEL_LIST_ON, HEDGE_DELAY, INPUT_RATE, TIMEOUT_MAX, FANOUT, REASONING_KEYS, EXPLORE_MODE, LAZY_TIERS, CLOUD_SKIP, BASE_PATH, WORKER_MAX, WORKER_MAX_FAILOVER, TOOL_RESUME, RACE_WATCHDOG, WARM_CONNECT_WAIT, GOSSIPER_URL, GOSSIPER_ENABLED, HIDE_DYVA, CTX_CONFIDENT_FRACTION, RERANK_BUSY_SECS, RERANK_UP_SECS, RERANK_DOWN_SECS, AFFINITY_PREFIX_MSGS, AFFINITY_MIN_TOKENS, AFFINITY_TTL_SECS, AFFINITY_MAX_ENTRIES, AFFINITY_FLOOR_HOSTS, EMBED_MODEL, ALIASES, ALIASES_TEXT, STRIP_ENABLED, STRIP_AFTER_HOSTS, STRIP_AFTER_SECS, STRIP_KEEP_LAST
+    global WORKER_COUNT, TIMEOUT, MIN_COUNT, ADMIN_PW, _LOCAL, MODEL_LIST, MODEL_LIST_ON, HEDGE_DELAY, INPUT_RATE, TIMEOUT_MAX, FANOUT, REASONING_KEYS, EXPLORE_MODE, LAZY_TIERS, CLOUD_SKIP, BASE_PATH, WORKER_MAX, WORKER_MAX_FAILOVER, TOOL_RESUME, RACE_WATCHDOG, WARM_CONNECT_WAIT, GOSSIPER_URL, GOSSIPER_ENABLED, HIDE_DYVA, CTX_CONFIDENT_FRACTION, RERANK_BUSY_SECS, RERANK_UP_SECS, RERANK_DOWN_SECS, AFFINITY_PREFIX_MSGS, AFFINITY_MIN_TOKENS, AFFINITY_TTL_SECS, AFFINITY_MAX_ENTRIES, AFFINITY_FLOOR_HOSTS, EMBED_MODEL, ALIASES, ALIASES_TEXT, STRIP_ENABLED, STRIP_AFTER_HOSTS, STRIP_AFTER_SECS, STRIP_KEEP_LAST, COMPACT_NUDGE_TOKENS
     if not os.path.exists(SETTINGS_FILE):
         return
     try:
@@ -907,6 +914,8 @@ def load_settings():
         STRIP_AFTER_SECS = int(s["strip_after_secs"])
     if isinstance(s.get("strip_keep_last"), (int, float)) and s["strip_keep_last"] >= 0:
         STRIP_KEEP_LAST = int(s["strip_keep_last"])
+    if isinstance(s.get("compact_nudge_tokens"), (int, float)) and s["compact_nudge_tokens"] >= 0:
+        COMPACT_NUDGE_TOKENS = int(s["compact_nudge_tokens"])
     if isinstance(s.get("fanout"), (int, float)) and s["fanout"] > 0:
         FANOUT = s["fanout"]
     if isinstance(s.get("min_count"), int) and s["min_count"] >= 1:
@@ -972,7 +981,7 @@ def save_settings(extra=None):
     data.update({"workers": WORKER_COUNT, "timeout": TIMEOUT,
                  "hedge_delay": HEDGE_DELAY, "warm_connect_wait": WARM_CONNECT_WAIT, "input_rate": INPUT_RATE, "timeout_max": TIMEOUT_MAX, "fanout": FANOUT, "reasoning_keys": REASONING_KEYS, "ctx_confident_fraction": CTX_CONFIDENT_FRACTION,
                  "worker_max": WORKER_MAX, "worker_max_failover": WORKER_MAX_FAILOVER, "tool_resume": TOOL_RESUME, "race_watchdog": RACE_WATCHDOG,
-                 "strip_enabled": STRIP_ENABLED, "strip_after_hosts": STRIP_AFTER_HOSTS, "strip_after_secs": STRIP_AFTER_SECS, "strip_keep_last": STRIP_KEEP_LAST,
+                 "strip_enabled": STRIP_ENABLED, "strip_after_hosts": STRIP_AFTER_HOSTS, "strip_after_secs": STRIP_AFTER_SECS, "strip_keep_last": STRIP_KEEP_LAST, "compact_nudge_tokens": COMPACT_NUDGE_TOKENS,
                  "min_count": MIN_COUNT, "local": _LOCAL, "explore": EXPLORE_MODE, "hide_dyva": HIDE_DYVA,
                  "lazy_tiers": LAZY_TIERS, "reputation_cache_ttl": REPUTATION_CACHE_TTL,
                  "admin_pw": ADMIN_PW, "model_list": MODEL_LIST, "model_list_on": MODEL_LIST_ON,
@@ -6303,7 +6312,21 @@ def _set_cache_ttl(ttl):
     _FIND_CACHE = cachetools.TTLCache(maxsize=512, ttl=REPUTATION_CACHE_TTL)
 
 
+def _strip_model_comment(sub):
+    """A model query may carry a trailing source tag after `#` — `qwen3.8# computer1` — so the
+    operator can see in the feed/jobs view where a request came from. `#` starts a comment:
+    everything from it on is routing-irrelevant. Return (query_without_comment, comment). The
+    original string (with the tag) stays on the request for display; only routing uses the clean
+    part. Model names never contain `#`, so this is unambiguous."""
+    s = sub or ""
+    i = s.find("#")
+    if i < 0:
+        return s, ""
+    return s[:i].rstrip(), s[i + 1:].strip()
+
+
 def find_servers(sub, caps=None):
+    sub, _ = _strip_model_comment(sub)   # '#' source tag is for display, never for host matching
     if not LAZY_TIERS:
         return _find_servers_impl(sub, caps)
     key = (sub, None if caps is None else frozenset(caps))
@@ -6357,6 +6380,7 @@ def find_servers_fallback(sub, caps=None):
     Returns (servers, segment_of). segment_of is {} for a single target (no chain) — an empty
     map is the no-op signal the race honours as 'order by reputation as before'. Alias expansion
     happens BEFORE the split, so a chain alias ('!uncensored' -> 'a,b') fans into real segments."""
+    sub, _ = _strip_model_comment(sub)   # drop the '#' source tag before the chain split
     chain = _split_fallback(expand_aliases(sub, ALIASES))
     if len(chain) <= 1:
         return find_servers(sub, caps), {}
@@ -10953,8 +10977,10 @@ async def _drain_stream(resp, first_line, upstream_openai, model,
         m = obj.get("message") or {}
         if m.get("content"):
             content += m["content"]
+            _worker_peek(wid, m["content"])            # live content tap + last-token stamp
         if m.get("thinking"):
             thinking += m["thinking"]
+            _worker_peek(wid, m["thinking"], kind="thinking")   # a thinking-loop straggler is otherwise invisible
         tcs = m.get("tool_calls")
         if tcs:
             tool_calls.extend(tcs)
@@ -10978,6 +11004,15 @@ async def _drain_stream(resp, first_line, upstream_openai, model,
     def _ended():
         # A non-interrupt end: 'done' if the host actually signalled it, else a stall.
         return "done" if done_obj is not None else "stalled"
+
+    # Tell the worker view we're CONNECTED and producing, exactly as _pump_stream does for the
+    # committed stream. The buffered drain IS the slow part (the whole generation), so without
+    # this the card sat on its last "finding" state for the entire run and the already-latched
+    # green run-bar never reached the client until unregister, and the peek pane showed nothing.
+    if wid:
+        _set_worker_phase(wid, "generating")
+        with contextlib.suppress(Exception):
+            await _broadcast_workers()
 
     outcome = None
     try:
@@ -11264,6 +11299,156 @@ def _info_ndjson(model_in, info, text=None):
             "prompt_eval_count": 0, "prompt_eval_duration": 0,
             "eval_count": 0, "eval_duration": 0, "dyva_info": info}
     return json.dumps(first) + "\n" + json.dumps(last) + "\n"
+
+
+# --- Opportunistic compaction nudge ------------------------------------------------------
+# See brainstorm/oversized-prompt-client-compaction-nudge.md. The model has a compaction tool
+# and never calls it; when the prompt is over the user's threshold dyva makes that call for it.
+_COMPACT_PROBE_PROMPT = (
+    "You are about to exceed your context window. Your ONLY task right now is context "
+    "management. If — and only if — one of your available tools exists to compact, summarize, "
+    "condense, or otherwise REDUCE the size of this conversation, call that tool now with "
+    "appropriate arguments. Do NOT call any tool that reads, writes, edits, searches, deletes, "
+    "or executes — those grow the context, they don't shrink it. If no tool reduces the "
+    "conversation, do not call anything and reply with the single word NONE."
+)
+# Safety backstop for the footgun: never forward a tool whose name reads as mutating/destructive,
+# even if the model picked it. The model selects; this only vetoes the clearly-unsafe pick.
+_COMPACT_FORBID = re.compile(
+    r"(?:bash|shell|cmd|exec|execute|spawn|run_|_run|rm|delete|remove|unlink|drop|write|"
+    r"edit|patch|apply|append|insert|create|mkdir|touch|move|rename|kill|send|post|put|deploy)",
+    re.I)
+
+
+def _declared_tool_names(tools):
+    """The function names a request's `tools` array declares, in order (OpenAI tool shape,
+    with a tolerant fallback to a bare {name}). Empty list when there are none."""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else None
+        name = (fn or {}).get("name") or t.get("name")
+        if name:
+            out.append(name)
+    return out
+
+
+def _compaction_tool_call_from(tc):
+    """Normalise a picked tool-call to (name, args_obj, args_str, call_id). `arguments` may be a
+    JSON string (OpenAI) or an object (Ollama); return both forms so each output dialect uses the
+    one it needs."""
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+    name = (fn or {}).get("name") or tc.get("name") or ""
+    args = (fn or {}).get("arguments")
+    if args is None:
+        args = tc.get("arguments")
+    if isinstance(args, str):
+        args_str = args or "{}"
+        try:
+            args_obj = json.loads(args_str)
+        except Exception:
+            args_obj = {}
+    else:
+        args_obj = args or {}
+        args_str = json.dumps(args_obj)
+    return name, args_obj, args_str, (tc.get("id") or f"call_{int(time.time())}")
+
+
+def _compaction_response(model, tc, do_stream, openai_format, anthropic=False):
+    """A synthetic assistant turn carrying ONE tool-call, finish/done reason 'tool_calls', in the
+    request's dialect+transport — the same delivery shape _info_response uses for text turns."""
+    name, args_obj, args_str, call_id = _compaction_tool_call_from(tc)
+    now = _now_iso()
+    ollama_tc = [{"function": {"name": name, "arguments": args_obj}}]
+    data = {"model": model, "created_at": now,
+            "message": {"role": "assistant", "content": "", "tool_calls": ollama_tc},
+            "done": True, "done_reason": "tool_calls",
+            "total_duration": 0, "load_duration": 0,
+            "prompt_eval_count": 0, "prompt_eval_duration": 0, "eval_count": 0, "eval_duration": 0}
+    if not do_stream:
+        # Non-stream: reuse the exact converter the normal path uses (handles openai/anthropic/ollama).
+        return chat_fmt(data, model, openai_format, anthropic=anthropic)
+    if openai_format:
+        delta = {"role": "assistant", "tool_calls": [
+            {"index": 0, "id": call_id, "type": "function",
+             "function": {"name": name, "arguments": args_str}}]}
+        text = (sse_str(sse_chunk(model, delta))
+                + sse_str(sse_chunk(model, {}, done=True, finish_reason="tool_calls")))
+        return web.Response(text=text, content_type="text/event-stream")
+    first = {"model": model, "created_at": now,
+             "message": {"role": "assistant", "content": "", "tool_calls": ollama_tc}, "done": False}
+    last = {"model": model, "created_at": now,
+            "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "tool_calls",
+            "total_duration": 0, "load_duration": 0,
+            "prompt_eval_count": 0, "prompt_eval_duration": 0, "eval_count": 0, "eval_duration": 0}
+    return web.Response(text=json.dumps(first) + "\n" + json.dumps(last) + "\n",
+                        content_type="application/x-ndjson")
+
+
+async def _pick_compaction_tool(session, model, tools, remote=None, req_caps=None):
+    """Ask a model — given ONLY the tool schemas, never the oversized context — to call a
+    compaction tool, racing the tools-capable pool for a tiny prompt (so it places even when the
+    real request fits nowhere). Return the picked tool-call (one of the declared tools) or None."""
+    declared = set(_declared_tool_names(tools))
+    if not declared:
+        return None
+    servers = find_servers(model, ["tools"])
+    if not servers:
+        return None
+    probe = {"messages": [{"role": "user", "content": _COMPACT_PROBE_PROMPT}],
+             "tools": tools, "stream": False, "options": {"temperature": 0}}
+    try:
+        result, _errs, _stopped = await _race_servers(
+            session, model, servers, probe, do_stream=True,
+            remote=remote, caps=["tools"], hedge_delay=HEDGE_DELAY)
+    except Exception as e:
+        log.debug("compaction probe failed to race: %s", e)
+        return None
+    if not result:
+        return None
+    _, host, full, resp, first_line, _first, oai = result
+    try:
+        data, _outcome = await _drain_stream(resp, first_line, oai, full, host=host, full=full)
+    except Exception as e:
+        log.debug("compaction probe drain failed: %s", e)
+        return None
+    finally:
+        with contextlib.suppress(Exception):
+            await resp.release()
+    for tc in ((data.get("message") or {}).get("tool_calls") or []):
+        name = (tc.get("function") or {}).get("name") if isinstance(tc, dict) else None
+        if name in declared:
+            return tc
+    return None
+
+
+async def _compaction_nudge(session, model, payload, openai_format, anthropic, do_stream,
+                            remote=None, req_caps=None, pick=None):
+    """If the prompt is over COMPACT_NUDGE_TOKENS and the request declares tools, get a model to
+    call the client's compaction tool and return that tool-call as the response (client runs it).
+    Return None to fall through to the normal race. Off by default (threshold 0)."""
+    if not COMPACT_NUDGE_TOKENS or COMPACT_NUDGE_TOKENS <= 0:
+        return None
+    tools = payload.get("tools")
+    if not tools:
+        return None
+    # Anthropic streaming tool_use isn't emitted here; fall through rather than ship malformed SSE.
+    if anthropic and do_stream:
+        return None
+    est = _estimate_prompt_tokens(payload)
+    if not est or est < COMPACT_NUDGE_TOKENS:
+        return None
+    tc = await (pick or _pick_compaction_tool)(session, model, tools, remote=remote, req_caps=req_caps)
+    if not tc:
+        return None
+    name = (tc.get("function") or {}).get("name") if isinstance(tc, dict) else None
+    if not name or _COMPACT_FORBID.search(name):
+        log.info("compaction nudge: model picked %r — not a safe compaction tool, abstaining", name)
+        return None
+    log.info("compaction nudge: %s prompt ~%d tok >= %d — forwarding %s() to the client to self-compact",
+             model, est, COMPACT_NUDGE_TOKENS, name)
+    return _compaction_response(model, tc, do_stream, openai_format, anthropic=anthropic)
 
 
 def _quick_test_answer_ok(content):
@@ -11720,6 +11905,16 @@ async def _proxy_chat(request, session, model_in, opayload, do_stream, openai_fo
         if info is None:
             return web.json_response(err_obj(f"no available servers for '{model_in}'", "model_not_found"), status=404)
         return _info_response(model_list[0], info, do_stream=do_stream, openai_format=openai_format)
+
+    # Opportunistic compaction nudge: over the user's prompt-size threshold, ask a model (fed only
+    # the tool list) to call the client's own compaction tool and hand that call back so the client
+    # self-compacts — the compaction the model never does itself. Off by default; fires BEFORE the
+    # affinity/ctx contextvars are set, so the tiny probe places on tools hosts regardless of the
+    # oversized request's ctx. See brainstorm/oversized-prompt-client-compaction-nudge.md.
+    _nudge = await _compaction_nudge(session, model_list[0], opayload, openai_format, anthropic,
+                                     do_stream, remote=request.remote, req_caps=req_caps)
+    if _nudge is not None:
+        return _nudge
 
     # Host-affinity context for THIS request: key off the stable prefix (first N user messages)
     # and the prompt size. find_servers (just below) reads it to keep a large thread on its warm
@@ -13456,7 +13651,7 @@ async def handle_settings_get(request):
     return web.json_response({"workers": WORKER_COUNT, "timeout": TIMEOUT,
                               "hedge_delay": HEDGE_DELAY, "warm_connect_wait": WARM_CONNECT_WAIT, "input_rate": INPUT_RATE, "timeout_max": TIMEOUT_MAX, "fanout": FANOUT, "reasoning_keys": REASONING_KEYS, "ctx_confident_fraction": CTX_CONFIDENT_FRACTION,
                               "worker_max": WORKER_MAX, "worker_max_failover": WORKER_MAX_FAILOVER, "tool_resume": TOOL_RESUME, "race_watchdog": RACE_WATCHDOG,
-                              "strip_enabled": STRIP_ENABLED, "strip_after_hosts": STRIP_AFTER_HOSTS, "strip_after_secs": STRIP_AFTER_SECS, "strip_keep_last": STRIP_KEEP_LAST,
+                              "strip_enabled": STRIP_ENABLED, "strip_after_hosts": STRIP_AFTER_HOSTS, "strip_after_secs": STRIP_AFTER_SECS, "strip_keep_last": STRIP_KEEP_LAST, "compact_nudge_tokens": COMPACT_NUDGE_TOKENS,
                               "min_count": MIN_COUNT, "local": _LOCAL,
                               "explore": EXPLORE_MODE, "hide_dyva": HIDE_DYVA,
                               "lazy_tiers": LAZY_TIERS,
@@ -13485,7 +13680,7 @@ async def handle_settings_post(request):
       '200':
         description: Updated settings
     """
-    global WORKER_COUNT, TIMEOUT, MIN_COUNT, ADMIN_PW, _LOCAL, MODEL_LIST, MODEL_LIST_ON, HEDGE_DELAY, INPUT_RATE, TIMEOUT_MAX, FANOUT, REASONING_KEYS, EXPLORE_MODE, LAZY_TIERS, CLOUD_SKIP, BASE_PATH, WORKER_MAX, WORKER_MAX_FAILOVER, TOOL_RESUME, RACE_WATCHDOG, WARM_CONNECT_WAIT, GOSSIPER_URL, GOSSIPER_ENABLED, HIDE_DYVA, CTX_CONFIDENT_FRACTION, RERANK_BUSY_SECS, RERANK_UP_SECS, RERANK_DOWN_SECS, AFFINITY_PREFIX_MSGS, AFFINITY_MIN_TOKENS, AFFINITY_TTL_SECS, AFFINITY_MAX_ENTRIES, AFFINITY_FLOOR_HOSTS, EMBED_MODEL, ALIASES, ALIASES_TEXT, STRIP_ENABLED, STRIP_AFTER_HOSTS, STRIP_AFTER_SECS, STRIP_KEEP_LAST
+    global WORKER_COUNT, TIMEOUT, MIN_COUNT, ADMIN_PW, _LOCAL, MODEL_LIST, MODEL_LIST_ON, HEDGE_DELAY, INPUT_RATE, TIMEOUT_MAX, FANOUT, REASONING_KEYS, EXPLORE_MODE, LAZY_TIERS, CLOUD_SKIP, BASE_PATH, WORKER_MAX, WORKER_MAX_FAILOVER, TOOL_RESUME, RACE_WATCHDOG, WARM_CONNECT_WAIT, GOSSIPER_URL, GOSSIPER_ENABLED, HIDE_DYVA, CTX_CONFIDENT_FRACTION, RERANK_BUSY_SECS, RERANK_UP_SECS, RERANK_DOWN_SECS, AFFINITY_PREFIX_MSGS, AFFINITY_MIN_TOKENS, AFFINITY_TTL_SECS, AFFINITY_MAX_ENTRIES, AFFINITY_FLOOR_HOSTS, EMBED_MODEL, ALIASES, ALIASES_TEXT, STRIP_ENABLED, STRIP_AFTER_HOSTS, STRIP_AFTER_SECS, STRIP_KEEP_LAST, COMPACT_NUDGE_TOKENS
     resp = await _check_local(request) or _check_admin(request)
     if resp:
         return resp
@@ -13531,6 +13726,8 @@ async def handle_settings_post(request):
         STRIP_AFTER_SECS = min(int(body["strip_after_secs"]), 86400)      # 0 = off (time trigger)
     if isinstance(body.get("strip_keep_last"), (int, float)) and body["strip_keep_last"] >= 0:
         STRIP_KEEP_LAST = min(int(body["strip_keep_last"]), 1000)
+    if isinstance(body.get("compact_nudge_tokens"), (int, float)) and body["compact_nudge_tokens"] >= 0:
+        COMPACT_NUDGE_TOKENS = min(int(body["compact_nudge_tokens"]), 100000000)   # 0 = off
     if isinstance(body.get("fanout"), (int, float)) and body["fanout"] > 0:
         FANOUT = body["fanout"]
     if isinstance(body.get("min_count"), int) and body["min_count"] >= 1:
@@ -13610,7 +13807,7 @@ async def handle_settings_post(request):
     return web.json_response({"workers": WORKER_COUNT, "timeout": TIMEOUT,
                               "hedge_delay": HEDGE_DELAY, "warm_connect_wait": WARM_CONNECT_WAIT, "input_rate": INPUT_RATE, "timeout_max": TIMEOUT_MAX, "fanout": FANOUT, "reasoning_keys": REASONING_KEYS, "ctx_confident_fraction": CTX_CONFIDENT_FRACTION,
                               "worker_max": WORKER_MAX, "worker_max_failover": WORKER_MAX_FAILOVER, "tool_resume": TOOL_RESUME, "race_watchdog": RACE_WATCHDOG,
-                              "strip_enabled": STRIP_ENABLED, "strip_after_hosts": STRIP_AFTER_HOSTS, "strip_after_secs": STRIP_AFTER_SECS, "strip_keep_last": STRIP_KEEP_LAST,
+                              "strip_enabled": STRIP_ENABLED, "strip_after_hosts": STRIP_AFTER_HOSTS, "strip_after_secs": STRIP_AFTER_SECS, "strip_keep_last": STRIP_KEEP_LAST, "compact_nudge_tokens": COMPACT_NUDGE_TOKENS,
                               "min_count": MIN_COUNT, "local": _LOCAL,
                               "explore": EXPLORE_MODE, "hide_dyva": HIDE_DYVA,
                               "lazy_tiers": LAZY_TIERS,

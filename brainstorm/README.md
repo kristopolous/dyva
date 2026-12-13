@@ -18,6 +18,7 @@ shipped have graduated out of here (into the code and `docs/`).
 | [skip-to-next-host.md](skip-to-next-host.md) | designed | restore the per-worker "skip" control — abandon a stalled host for the next, connection never dropped, partial toolcalls truncated to invalid |
 | [auth-required-hosts.md](auth-required-hosts.md) | idea | recognize 401 "API token required" (LM Studio/Bearer) and quarantine the host instead of re-racing it |
 | [mcp-oauth-connect.md](mcp-oauth-connect.md) | designed | let dyva log in to OAuth-gated MCP servers (Product Hunt first) as a public OAuth client — consent is the only control, zero safeguards |
+| [oversized-prompt-client-compaction-nudge.md](oversized-prompt-client-compaction-nudge.md) | designed | over a user-set prompt-size threshold, a decision model (fed only the tool list) calls the client's own compaction tool; dyva forwards the call so the client self-compacts — the opportunistic compaction models never do themselves |
 | [self-update-tab.md](self-update-tab.md) | designed, knobs open | a tab of packaged updater-agents that refresh web-sourced reference data (pricing, evals…) over dyva's own pool, feeding **alias routes** (`=image-edit`) |
 
 Status legend: **designed** = written down, ready to build, not built · **parked** =
