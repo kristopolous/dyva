@@ -15499,6 +15499,69 @@ async def handle_ollama_chat(request):
     ---
     tags: [Chat]
     summary: Chat completion using Ollama /api/chat format. Served by hosts in the pool.
+    requestBody:
+      required: true
+      description: Ollama /api/chat request body. Unlisted fields are forwarded to the host as-is.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [model, messages]
+            properties:
+              model:
+                type: string
+                description: >-
+                  Model name, or a dyva routing query — aliases, the ',' / '|' / ';' grammar,
+                  a 'tps>N' style directive, and a trailing '# comment' source tag.
+              messages:
+                type: array
+                description: The conversation so far.
+                items:
+                  type: object
+                  required: [role]
+                  properties:
+                    role:
+                      type: string
+                      enum: [system, user, assistant, tool]
+                    content:
+                      description: Text, or an array of content parts for multimodal input.
+                    images:
+                      type: array
+                      items:
+                        type: string
+                      description: Base64-encoded images for vision models.
+                    tool_calls:
+                      type: array
+                      items:
+                        type: object
+                    tool_name:
+                      type: string
+                      description: Name of the tool whose result this 'tool' message carries.
+              stream:
+                type: boolean
+                default: false
+                description: Stream the reply as NDJSON chunks instead of one JSON object.
+              think:
+                type: boolean
+                description: Ask for (or suppress) the model's reasoning/thinking output.
+              tools:
+                type: array
+                description: Function tools the model may call.
+                items:
+                  type: object
+              options:
+                type: object
+                description: Ollama generation options (num_ctx, temperature, num_predict, ...).
+              format:
+                description: '"json", or a JSON Schema object, for structured output.'
+              keep_alive:
+                description: How long the host keeps the model loaded after the request.
+              reasoning_effort:
+                type: string
+                enum: [none, minimal, low, medium, high, xhigh, max]
+                description: >-
+                  Reasoning effort. Forwarded upstream and snapped to the host's supported
+                  levels if it rejects the exact value.
     responses:
       '200':
         description: Chat completion response (NDJSON stream or JSON)
@@ -26574,7 +26637,11 @@ def make_app():
     swagger.add_post("/v1/systemone", handle_systemone)
     swagger.add_post("/api/stop", handle_ollama_stop)
     swagger.add_post("/api/pull", handle_api_pull)
-    swagger.add_post("/api/chat", handle_ollama_chat)
+    # validate=False: the requestBody above is DOCUMENTATION only. With validation on, swagger3
+    # hard-400s any content-type it hasn't been given a media handler for (e.g. application/x-ndjson)
+    # and any field whose type doesn't match — both real on this hot path — so it stays off here and
+    # the handler keeps doing its own parsing/erroring. The body still renders in /docs.
+    swagger.add_post("/api/chat", handle_ollama_chat, validate=False)
     swagger.add_post("/api/generate", handle_ollama_generate)
     swagger.add_post("/v1/chat/completions", handle_openai_chat)
     swagger.add_post("/chat/completions", handle_openai_chat)
