@@ -612,6 +612,8 @@ table.hd-model-kv td.hd-kv-k{color:var(--text-faint);white-space:nowrap}
 .worker-card .worker-model{font-family:var(--font-mono);font-size:var(--fs-md);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto;min-width:0}
 .worker-sub{display:flex;align-items:baseline;gap:var(--sp-2);margin-top:1px;min-width:0}
 .worker-kind{flex:0 0 auto;font-size:var(--fs-3xs);letter-spacing:.03em;color:var(--text-dim);text-transform:uppercase}
+/* reasoning_effort the client asked for — accent so it reads as a deliberate dial, not chrome */
+.worker-effort{flex:0 0 auto;font-size:var(--fs-3xs);letter-spacing:.03em;color:var(--accent);text-transform:uppercase;white-space:nowrap}
 .worker-sub{min-width:0}
 .worker-sub .worker-host{margin-left:0;flex:1 1 auto}
 .kind-image{color:#e3b341}
@@ -3111,7 +3113,7 @@ function renderActivityWorkers(all){
     var card=document.createElement('div');card.className='ap-worker';
     var m=document.createElement('div');m.className='apw-model';
     // the class of inference, not the raw routing key
-    m.textContent=(w.kind||'text')+(w.rmodel?' \u00b7 '+String(w.rmodel).replace(/\\/g,'/').split('/').pop():'');
+    m.textContent=(w.kind||'text')+(w.rmodel?' \u00b7 '+String(w.rmodel).replace(/\\/g,'/').split('/').pop():'')+(w.effort?' \u00b7 effort '+w.effort:'');
     m.title=w.model||'';
     var meta=document.createElement('div');meta.className='apw-meta';
     if(w.phase){
@@ -3244,6 +3246,13 @@ function renderWorkers(workers){
       });
     });
     sub.appendChild(k);
+    // The reasoning-effort level this request asked for, if any — shown for the whole life of
+    // the worker (search and streaming), so you can watch a race actually run at the level set.
+    if(w.effort){
+      var ef=document.createElement('span');ef.className='worker-effort';
+      ef.textContent='effort '+w.effort;ef.title='reasoning_effort requested for this generation';
+      sub.appendChild(ef);
+    }
     var _agent=w.kind==='agent';                           // sub-agents stay controllable through every phase
     // Stop works at ANY point now, not just while racing: a committed, streaming worker
     // is cancelled via its re-armed stop handle (see _stream_chat_failover / _pump_stream),
@@ -3298,7 +3307,7 @@ function renderWorkers(workers){
         var peek=document.createElement('button');peek.type='button';peek.className='worker-stop';
         peek.textContent='peek';
         peek.title='watch the text this worker is streaming right now';
-        peek.addEventListener('click',function(){openWorkerPeek(w.wid,w.rmodel||w.model);});
+        peek.addEventListener('click',function(){openWorkerPeek(w.wid,w.rmodel||w.model,w.effort);});
         sub.appendChild(peek);
       }
     }
@@ -3518,6 +3527,7 @@ function _peekEl(){
   ov.innerHTML='<pre class="wp-body" id="wpBody"></pre>'
     +'<div class="wp-head"><span class="wp-title" id="wpTitle"></span>'
     +'<span class="wp-meta" id="wpMeta"></span>'
+    +'<button type="button" class="wp-btn wp-copy" id="wpCopy" title="copy the streamed output to the clipboard"><i class="bi bi-clipboard" aria-hidden="true"></i></button>'
     +'<button type="button" class="wp-btn wp-skip" id="wpSkip" title="skip — move this request to another host (keeps the connection; drops a partial tool call)"><i class="bi bi-skip-end" aria-hidden="true"></i></button>'
     +'<button type="button" class="wp-btn wp-stop" id="wpStop" title="stop — kill this worker"><i class="bi bi-sign-stop" aria-hidden="true"></i></button>'
     +'<button type="button" class="wp-btn wp-close" id="wpClose" title="close"><i class="bi bi-x-lg" aria-hidden="true"></i></button></div>';
@@ -3525,6 +3535,7 @@ function _peekEl(){
   ov.querySelector('#wpClose').addEventListener('click',closeWorkerPeek);
   ov.querySelector('#wpStop').addEventListener('click',function(){_peekAct('stop-worker',this);});
   ov.querySelector('#wpSkip').addEventListener('click',function(){_peekAct('skip-worker',this);});
+  ov.querySelector('#wpCopy').addEventListener('click',function(){_peekCopy(this);});
   return ov;
 }
 // Stop / Skip the worker currently in the pane — the same endpoints the worker-row buttons hit,
@@ -3536,6 +3547,23 @@ function _peekAct(ep,btn){
   fetch(ep+'?wid='+encodeURIComponent(_peekWid),{cache:'no-store'})
     .then(function(r){if(!r.ok)throw 0;}).catch(function(){})
     .then(function(){setTimeout(function(){btn.disabled=false;},700);});
+}
+// Copy everything the pane has tailed so far (the live #wpBody text — content + thinking since
+// it opened, plus the backfill tail it opened on). writeText must run inside this click handler;
+// _execCopy is the textarea fallback shared with the rest of the app. Brief icon/title feedback.
+function _peekCopy(btn){
+  var body=document.getElementById('wpBody');
+  var text=body?body.textContent:'';
+  var icon=btn.querySelector('i'),was=icon?icon.className:'';
+  var TIP='copy the streamed output to the clipboard';
+  function done(ok){
+    if(icon){icon.className=ok?'bi bi-clipboard-check':'bi bi-clipboard-x';setTimeout(function(){icon.className=was;},900);}
+    btn.title=ok?'copied':'copy failed';setTimeout(function(){btn.title=TIP;},1200);
+  }
+  if(!text){btn.title='nothing to copy yet';setTimeout(function(){btn.title=TIP;},1200);return;}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(function(){done(true);},function(){done(_execCopy(text));});
+  }else{done(_execCopy(text));}
 }
 function _peekCounts(){
   // the whole diagnosis in one phrase: how much CONTENT vs THINKING has come through. A straggler
@@ -3570,11 +3598,11 @@ function _peekMeta(){
   }
   m.textContent='connecting…';m.className='wp-meta';
 }
-function openWorkerPeek(wid,label){
+function openWorkerPeek(wid,label,effort){
   var ov=_peekEl();
   if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
   _peekDone=false;_peekLast=0;_peekSeen=false;_peekAge0=null;_peekAgeBase=0;_peekPhase='';_peekChars=0;_peekThink=0;_peekToks=0;_peekWid=wid;
-  ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8);
+  ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8)+(effort?'  ·  effort '+effort:'');
   ov.querySelector('#wpBody').textContent='';
   ov.classList.add('open');_peekMeta();
   if(_peekTick)clearInterval(_peekTick);

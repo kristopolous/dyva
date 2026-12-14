@@ -1751,6 +1751,8 @@ def _worker_snapshot():
             "rmodel": w.get("rmodel"),
             "kind": w.get("kind") or "text",
             "service": w.get("service"),
+            "effort": w.get("effort"),   # requested reasoning_effort, shown on the card + peek
+
             "done": bool(done),
             "ok": w.get("ok"),
             # token accounting: prompt (upstream) / completion (downstream), the
@@ -1918,7 +1920,7 @@ def _client_title(request):
 
 
 async def _register_worker(model, total, stop, phase=None, host=None, kind="text",
-                           title=None):
+                           title=None, effort=None):
     wid = _new_wid()
     _trim_done_workers()
     if len(_workers) >= _WORKERS_MAX:
@@ -1939,6 +1941,7 @@ async def _register_worker(model, total, stop, phase=None, host=None, kind="text
         "kind": kind,
         "service": service_of(host) if host else None,
         "title": title,          # calling app's X-Title, if it sent one
+        "effort": effort,        # reasoning_effort the client asked for, if any (for the peek)
         "found": None,
         "done": None,
         "ok": None,
@@ -8820,6 +8823,22 @@ def _snap_reasoning_effort(requested, body):
                                          -_REASONING_ORDER.index(s)))
 
 
+def _requested_effort(payload):
+    """The reasoning-effort level a client ASKED FOR on this request, for the worker view —
+    so the Workers card and the live peek can show that a race is running at the level the
+    client wanted (the forwarding + per-host snap already work; this just makes it visible).
+    Standard OpenAI `reasoning_effort` (a bare string), or OpenRouter's `reasoning:{effort}`.
+    Lowercased; None when the request named none. Never the dyva-injected no-think 'low',
+    which is stamped per-host downstream, not here — this reflects the caller's intent only."""
+    if not isinstance(payload, dict):
+        return None
+    e = payload.get("reasoning_effort")
+    if not e:
+        r = payload.get("reasoning")
+        e = r.get("effort") if isinstance(r, dict) else None
+    return e.strip().lower() if isinstance(e, str) and e.strip() else None
+
+
 def _normalize_tool_schemas(tools):
     """Coerce every outgoing function tool to the shape strict hosts demand: `parameters` an
     object with a `properties` OBJECT. dyva forwards a client's tools AND injects its own, and a
@@ -11983,7 +12002,7 @@ async def _proxy_chat(request, session, model_in, opayload, do_stream, openai_fo
     cancel = asyncio.Event()   # manual-stop signal; armed onto the worker for the stream
     skip = asyncio.Event()     # manual-skip signal; re-armed onto the worker per streaming leg
     job_wid = await _register_worker(model_list[0], total, cancel.set, kind="text",
-                                     title=_client_title(request))
+                                     title=_client_title(request), effort=_requested_effort(opayload))
     # The context window we intend to send is prompt-derived and known NOW, before any
     # host answers — stash it so the active card can show it during the search/fan-out
     # phase (the MEASURED num_ctx replaces it once a host reports tokens).
