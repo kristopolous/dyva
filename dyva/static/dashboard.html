@@ -3113,7 +3113,7 @@ function renderActivityWorkers(all){
     var card=document.createElement('div');card.className='ap-worker';
     var m=document.createElement('div');m.className='apw-model';
     // the class of inference, not the raw routing key
-    m.textContent=(w.kind||'text')+(w.rmodel?' \u00b7 '+String(w.rmodel).replace(/\\/g,'/').split('/').pop():'')+(w.effort?' \u00b7 effort '+w.effort:'');
+    m.textContent=(w.kind||'text')+(w.rmodel?' \u00b7 '+String(w.rmodel).replace(/\\/g,'/').split('/').pop():'')+(w.effort?' \u00b7 '+w.effort:'');
     m.title=w.model||'';
     var meta=document.createElement('div');meta.className='apw-meta';
     if(w.phase){
@@ -3250,7 +3250,7 @@ function renderWorkers(workers){
     // the worker (search and streaming), so you can watch a race actually run at the level set.
     if(w.effort){
       var ef=document.createElement('span');ef.className='worker-effort';
-      ef.textContent='effort '+w.effort;ef.title='reasoning_effort requested for this generation';
+      ef.textContent=w.effort;ef.title='reasoning_effort requested for this generation';
       sub.appendChild(ef);
     }
     var _agent=w.kind==='agent';                           // sub-agents stay controllable through every phase
@@ -3602,7 +3602,7 @@ function openWorkerPeek(wid,label,effort){
   var ov=_peekEl();
   if(_peekWs){try{_peekWs.close()}catch(e){}_peekWs=null;}
   _peekDone=false;_peekLast=0;_peekSeen=false;_peekAge0=null;_peekAgeBase=0;_peekPhase='';_peekChars=0;_peekThink=0;_peekToks=0;_peekWid=wid;
-  ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8)+(effort?'  ·  effort '+effort:'');
+  ov.querySelector('#wpTitle').textContent=(label||wid)+'  ·  '+String(wid).slice(0,8)+(effort?'  ·  '+effort:'');
   ov.querySelector('#wpBody').textContent='';
   ov.classList.add('open');_peekMeta();
   if(_peekTick)clearInterval(_peekTick);
