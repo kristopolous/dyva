@@ -4545,7 +4545,16 @@ function addMsg(role,text,index){
     pen.addEventListener('click',function(e){e.stopPropagation();editUserMsg(index)});
     var rel=document.createElement('span');rel.className='act';rel.textContent='⟳';rel.title='Try again';
     rel.addEventListener('click',function(e){e.stopPropagation();retryUserMsg(index)});
-    acts.appendChild(pen);acts.appendChild(rel);
+    var cpy=document.createElement('span');cpy.className='act';cpy.textContent='⧉';cpy.title='Copy';
+    cpy.addEventListener('click',function(e){
+      e.stopPropagation();
+      var m=currentChat.messages[index];var t=(m&&m.content)||text;
+      _copyText(t).then(function(ok){
+        cpy.textContent=ok?'✓':'✕';cpy.title=ok?'Copied':'Copy failed';
+        setTimeout(function(){cpy.textContent='⧉';cpy.title='Copy'},1200);
+      });
+    });
+    acts.appendChild(pen);acts.appendChild(rel);acts.appendChild(cpy);
     r.appendChild(acts);
   }
   var _rec=index!==undefined?currentChat.messages[index]:null;
