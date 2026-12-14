@@ -59,9 +59,14 @@ A client (opencode-style) lets its conversation balloon — e.g. a 536k-token pr
    well-formed and dialect-correct (`finish_reason: tool_calls`, right shape for the
    request's OpenAI / Ollama / Anthropic dialect). The client's harness runs the tool,
    self-compacts, and resends a smaller request on its own. dyva does nothing further.
-4. **Fallback.** Model abstains, or the request declared no tools → normal behavior
-   (race it; honest overflow if nothing fits). No compaction tool means no nudge, by
-   construction.
+4. **Fallback — chain into the strip lever.** If the model abstains or picks an unsafe tool
+   (and the request had tools at all), dyva does NOT just race the oversized prompt: it falls
+   back to its own lever and strips older tool OUTPUT from the payload in place *now* (honoring
+   the `STRIP_ENABLED` master switch), then races the lighter prompt. This is the escalation
+   seen needed in the wild — opencode triggered the nudge but declares no model-callable
+   compaction tool, so without the fallback it just ground the 366k prompt. If there's nothing
+   to strip (no tool outputs, or STRIP_ENABLED off) it races normally. The request declaring no
+   tools at all → no nudge, by construction.
 
 ## Footgun — resolved to the constrained-selector stance
 

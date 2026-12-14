@@ -4165,9 +4165,9 @@ function _normalizeToolSequence(msgs){
   return merged;
 }
 // ---- user memories ----
-// A global (per-origin) list the model builds with save_memory and the user
-// prunes from /list. Stored in localStorage so it outlives any one chat and is
-// shared across all of them — the whole point of a memory. Each: {id,text,ts}.
+// A global (per-origin) list the model builds with save_memory / forget_memory and
+// the user also prunes from /list. Stored in localStorage so it outlives any one chat
+// and is shared across all of them — the whole point of a memory. Each: {id,text,ts}.
 // They reach the model by riding in on every system prompt (see buildSendMessages),
 // not via a read tool — the model writes, the prompt carries.
 function memGet(){
@@ -4191,6 +4191,21 @@ function memRemove(id){
   memSet(list);
   return list;
 }
+// Normalise for matching: lowercase, collapse runs of whitespace, trim. The model
+// forgets a fact by its text (it has no id — the preamble shows text only), so the
+// match has to tolerate small wording drift without being so loose it hits the wrong one.
+function _memNorm(s){return String(s||'').toLowerCase().replace(/\s+/g,' ').trim();}
+// Which remembered facts does `text` refer to? Exact (normalised) match wins outright —
+// a byte-for-byte quote is unambiguous even when it is also a substring of a longer fact.
+// Only when there is no exact match do we fall back to containment either way. The caller
+// treats 0 as "no match", 1 as remove, 2+ as ambiguous (refuse, ask to be specific).
+function memMatch(text){
+  var q=_memNorm(text); if(!q)return [];
+  var list=memGet();
+  var exact=list.filter(function(m){return m&&_memNorm(m.text)===q});
+  if(exact.length)return exact;
+  return list.filter(function(m){var t=m&&_memNorm(m.text);return t&&(t.indexOf(q)>=0||q.indexOf(t)>=0)});
+}
 // The current moment in the user's local zone AND UTC/GMT, as one line — lifted from
 // the old get_date tool. Prepended to every system prompt so the model always has a
 // clock (it has none of its own), re-stamped on each send.
@@ -4209,7 +4224,7 @@ function _sysPreamble(){
   var out=_nowStamp();
   var mems=memGet();
   if(mems.length){
-    out+='\n\nThings the user has asked you to remember (use save_memory to add more):\n'
+    out+='\n\nThings the user has asked you to remember (save_memory to add, forget_memory to drop one that is now wrong):\n'
        + mems.map(function(m){return '- '+m.text}).join('\n');
   }
   return out;
@@ -5389,7 +5404,7 @@ function disabledToolNames(){
 function alwaysOnToolNames(){
   var live=_toolFlags();
   var anyOpt=live.imageOn||live.videoOn||live.speechOn||live.webOn||live.agentsOn||live.docsOn;
-  var names=['ask_question','save_memory'];
+  var names=['ask_question','save_memory','forget_memory'];
   if(anyOpt){names.push('calc');names.push('help');}
   if(live.imageOn||live.videoOn||live.speechOn||live.webOn)names.push('list_assets');
   if(live.imageOn||live.videoOn||live.speechOn)names.push('search_models');
@@ -6387,7 +6402,7 @@ async function runStream(chatId,chatCreated,chatTitle,model,msgs,bubble,depth,ex
       }else if(fn.name==='save_memory'){
         // Client-executed, no network/permission: store the fact in localStorage so it
         // rides back in on every later system prompt (see _sysPreamble). The user prunes
-        // these from /list; the model only adds.
+        // these from /list; the model adds with save_memory and drops with forget_memory.
         var _mt=String(args.text||'').trim();
         if(!_mt){
           results.push({text:'save_memory needs a non-empty "text" — the fact to remember.',md:'`⚠ save_memory`'});
@@ -6395,6 +6410,30 @@ async function runStream(chatId,chatCreated,chatTitle,model,msgs,bubble,depth,ex
           var _mr=memAdd(_mt);
           results.push({text:JSON.stringify({saved:true,note:'Remembered. It will be shown to you at the start of every chat until the user removes it.'}),
                         md:'`save_memory` — '+escHtml(_mt.slice(0,80))});
+        }
+      }else if(fn.name==='forget_memory'){
+        // The write-side counterpart to save_memory: drop a now-wrong fact so it stops
+        // riding in on the preamble. Matched by text (the model has no id), and LOSSY, so
+        // an ambiguous match removes nothing and asks the model to be more specific — the
+        // one memory op where we would rather refuse than guess. To CHANGE a fact the model
+        // forgets the old then saves the new; there is no update verb.
+        var _ft=String(args.text||'').trim();
+        if(!_ft){
+          results.push({text:'forget_memory needs a non-empty "text" — which remembered fact to drop.',md:'`⚠ forget_memory`'});
+        }else{
+          var _fm=memMatch(_ft);
+          if(!_fm.length){
+            results.push({text:JSON.stringify({forgot:false,note:'No remembered fact matched that text; nothing was removed.'}),
+                          md:'`forget_memory` — no match'});
+          }else if(_fm.length>1){
+            results.push({text:JSON.stringify({forgot:false,ambiguous:true,matches:_fm.map(function(m){return m.text}),
+                          note:'That text matches more than one remembered fact. Call forget_memory again with wording that matches only the one you mean.'}),
+                          md:'`forget_memory` — ambiguous ('+_fm.length+' matches)'});
+          }else{
+            memRemove(_fm[0].id);
+            results.push({text:JSON.stringify({forgot:true,removed:_fm[0].text,note:'Forgotten. It will no longer be shown to you at the start of chats.'}),
+                          md:'`forget_memory` — '+escHtml(_fm[0].text.slice(0,80))});
+          }
         }
       }else if(fn.name==='convert_currency'){
         // Keyless, client-executed. Primary + mirror from the fawazahmed0 currency-api
@@ -7671,11 +7710,15 @@ var GET_SCREENSHOT_TOOL={type:'function',function:{name:'get_screenshot',descrip
 // No params, no network, no permission: computed in the browser from the user's clock.
 // Always offered (like ask_question) so the model always has a current date/time.
 var GET_DATE_TOOL={type:'function',function:{name:'get_date',description:'Get the current date and time. Returns the user’s local time (with day of week and time zone) and the equivalent UTC/GMT time. You have no clock of your own — call this whenever the current date, day, or time matters.',parameters:{type:'object',properties:{}}}};
-// Memory: a CLIENT-executed tool. The model asks, the browser stores the fact in
-// localStorage (survives across all chats), and it rides back in on every later
-// system prompt. Always offered (like ask_question) so the model can always choose
-// to remember. The user sees and prunes these from /list; the model only adds.
+// Memory: CLIENT-executed tools. The model asks, the browser stores/drops the fact in
+// localStorage (survives across all chats), and the list rides back in on every later
+// system prompt. Always offered (like ask_question) so the model can always choose to
+// remember or to retract. The user also sees and prunes these from /list.
 var SAVE_MEMORY_TOOL={type:'function',function:{name:'save_memory',description:'Remember a durable fact about the user or their preferences for future conversations (e.g. their name, how they like answers formatted, an ongoing project). Saved on the user’s device and shown back to you at the start of every chat — so save only lasting facts worth carrying, not one-off task details. The user can see and delete what you save.',parameters:{type:'object',properties:{text:{type:'string',description:'The fact to remember, as a short self-contained sentence, e.g. "Prefers metric units." or "Is building a CLI called dyva."'}},required:['text']}}};
+// The write-side counterpart to save_memory: drop a fact that is now wrong or stale so it
+// stops being shown to you. Identified by text (you have no id); an ambiguous match removes
+// nothing. To CHANGE a fact, forget the old one and save the new — there is no update tool.
+var FORGET_MEMORY_TOOL={type:'function',function:{name:'forget_memory',description:'Forget a durable fact you previously saved with save_memory, when it has become wrong or out of date. Identify it by its text, worded to match how it appears in the remembered-facts list at the start of the chat. If your text matches more than one fact, nothing is removed and you are asked to be more specific. To change a fact, forget the old one and save the corrected version.',parameters:{type:'object',properties:{text:{type:'string',description:'The remembered fact to drop, worded closely enough to match exactly one entry in the list, e.g. "Prefers metric units."'}},required:['text']}}};
 var GET_LOCATION_TOOL={type:'function',function:{name:'get_location',description:'Get the user’s current location (latitude, longitude, accuracy in metres). Runs in the user’s browser, which asks their permission first — they may decline. Use it only when the task genuinely needs where they are (local weather, nearby places, their time zone). Returns coordinates, not a street address.',parameters:{type:'object',properties:{}}}};
 // Resolves to {ok,lat,lon,acc} or {ok:false,err}. The browser's own permission prompt is the
 // consent gate; never throws (a decline/unavailable is a normal tool result the model handles).
@@ -7690,7 +7733,7 @@ function _getLocation(){
 }
 var _ALL_TOOL_DEFS=[IMG_TOOL,EDIT_TOOL,VIDEO_TOOL,ASK_TOOL,SPEECH_TOOL,WEB_TOOL,
                     SPAWN_TOOL,CALC_TOOL,CONVERT_CURRENCY_TOOL,LIST_ASSETS_TOOL,SEARCH_MODELS_TOOL,
-                    GET_ASSET_TOOL,GET_SCREENSHOT_TOOL,GET_LOCATION_TOOL,GET_DATE_TOOL,SAVE_MEMORY_TOOL].concat(DOC_TOOLS);
+                    GET_ASSET_TOOL,GET_SCREENSHOT_TOOL,GET_LOCATION_TOOL,GET_DATE_TOOL,SAVE_MEMORY_TOOL,FORGET_MEMORY_TOOL].concat(DOC_TOOLS);
 var TOOL_DEFS={};_ALL_TOOL_DEFS.forEach(function(t){if(t&&t.function)TOOL_DEFS[t.function.name]=t.function});
 // The heavy tools: shipped with a BLANKED parameter schema (just the name + terse
 // description) to keep the biggest schemas off every turn's wire. The model guesses
@@ -7837,7 +7880,7 @@ function buildTools(){
   // deprecated — the date now rides in on every system prompt (see _sysPreamble),
   // so it is no longer offered. Its handler survives as a harmless fallback below
   // in case a model invents the call.
-  return out.concat([ASK_TOOL,SAVE_MEMORY_TOOL]);
+  return out.concat([ASK_TOOL,SAVE_MEMORY_TOOL,FORGET_MEMORY_TOOL]);
 }
 // wrench stays lit whenever any tool is enabled
 function paintTools(){

@@ -11423,6 +11423,26 @@ async def _pick_compaction_tool(session, model, tools, remote=None, req_caps=Non
     return None
 
 
+async def _compaction_fallback_strip(model, payload, t0, reason):
+    """No usable compaction tool from the model — fall back to dyva's own lever: strip older tool
+    OUTPUT from the payload in place NOW (honoring the STRIP_ENABLED master switch), so the race
+    starts on a lighter prompt instead of grinding the oversized one. Reports the outcome and
+    returns None so the caller falls through to the (now lighter) race."""
+    n = sv = 0
+    if STRIP_ENABLED:
+        n, sv = _strip_tool_output(payload.get("messages") or [], STRIP_KEEP_LAST)
+    if n:
+        await broadcast_activity("", model, "connected",
+            f"compaction: {model} - {reason}; stripped {n} older tool outputs (~{sv} chars), racing lighter",
+            duration=time.time() - t0)
+        log.info("compaction nudge: %s - %s; stripped %d tool outputs (~%d chars)", model, reason, n, sv)
+    else:
+        await broadcast_activity("", model, "warming",
+            f"compaction: {model} - {reason}; nothing to strip, racing normally",
+            duration=time.time() - t0)
+    return None
+
+
 async def _compaction_nudge(session, model, payload, openai_format, anthropic, do_stream,
                             remote=None, req_caps=None, pick=None):
     """If the prompt is over COMPACT_NUDGE_TOKENS and the request declares tools, get a model to
@@ -11439,13 +11459,23 @@ async def _compaction_nudge(session, model, payload, openai_format, anthropic, d
     est = _estimate_prompt_tokens(payload)
     if not est or est < COMPACT_NUDGE_TOKENS:
         return None
+    # Report the whole episode on the activity feed: triggered, then the outcome (forwarded /
+    # abstained / unsafe), so the operator can see opportunistic compaction happening and whether
+    # it took. No wid (this fires before the job worker exists); host blank (it's a pool probe).
+    _t0 = time.time()
+    await broadcast_activity("", model, "trying",
+        f"compaction: {model} prompt ~{est} tokens over {COMPACT_NUDGE_TOKENS} - asking the model to compact")
     tc = await (pick or _pick_compaction_tool)(session, model, tools, remote=remote, req_caps=req_caps)
-    if not tc:
-        return None
     name = (tc.get("function") or {}).get("name") if isinstance(tc, dict) else None
-    if not name or _COMPACT_FORBID.search(name):
+    if not tc or not name:
+        return await _compaction_fallback_strip(model, payload, _t0, "no compaction tool offered")
+    if _COMPACT_FORBID.search(name):
         log.info("compaction nudge: model picked %r — not a safe compaction tool, abstaining", name)
-        return None
+        return await _compaction_fallback_strip(model, payload, _t0,
+                                                f"model picked an unsafe tool ({name})")
+    await broadcast_activity("", model, "connected",
+        f"compaction: {model} - calling {name}() so the client self-compacts",
+        duration=time.time() - _t0)
     log.info("compaction nudge: %s prompt ~%d tok >= %d — forwarding %s() to the client to self-compact",
              model, est, COMPACT_NUDGE_TOKENS, name)
     return _compaction_response(model, tc, do_stream, openai_format, anthropic=anthropic)
