@@ -26452,18 +26452,42 @@ def _looks_like_browser(ua):
     return "mozilla/" in (ua or "").lower()
 
 
+def _real_client_ip(remote, xff):
+    # dyva runs behind a reverse proxy, so the raw TCP peer (request.remote) is the proxy's
+    # own address (127.0.0.1 on the same box) for EVERY request. The real client is the
+    # leftmost X-Forwarded-For hop when present — same rule the rate-limit peer uses.
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return remote
+
+
+def _hide_dyva_404(hide_on, remote, xff, ua, path):
+    # True when "hide dyva" should answer a WEB PAGE request with an empty 404. `path` is
+    # already BASE_PATH-stripped. Decided on the REAL client (not the proxy): localhost
+    # always passes; /v1 and /api always pass (the API stays reachable to non-browser
+    # clients); an honest browser UA always passes. Off by default -> never fires.
+    if not hide_on:
+        return False
+    if _real_client_ip(remote, xff) in ("127.0.0.1", "::1", "localhost"):
+        return False
+    is_api = any(path == p or path.startswith(p.rstrip("/") + "/") for p in _HIDE_API_PREFIXES)
+    if is_api:
+        return False
+    return not _looks_like_browser(ua)
+
+
 @web.middleware
 async def _hide_dyva_mw(request, handler):
     # When "hide dyva" is on, a remote non-browser GET of a WEB PAGE gets an empty 404 —
-    # so a drive-by `curl server:11434/` sees nothing. Localhost always passes; the /v1
-    # and /api endpoints always pass (the API stays reachable to non-browser clients);
-    # honest browser UAs always pass. Off by default, so this is a no-op unless enabled.
-    if HIDE_DYVA and request.remote not in ("127.0.0.1", "::1", "localhost"):
+    # so a drive-by `curl server:11434/` sees nothing. See _hide_dyva_404 for the policy.
+    if HIDE_DYVA:
         path = request.path
         if BASE_PATH and path.startswith(BASE_PATH):
             path = path[len(BASE_PATH):] or "/"
-        is_api = any(path == p or path.startswith(p.rstrip("/") + "/") for p in _HIDE_API_PREFIXES)
-        if not is_api and not _looks_like_browser(request.headers.get("User-Agent")):
+        if _hide_dyva_404(True, request.remote, request.headers.get("X-Forwarded-For"),
+                          request.headers.get("User-Agent"), path):
             return web.Response(status=404)
     return await handler(request)
 
