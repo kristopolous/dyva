@@ -347,9 +347,9 @@ body.chat{height:100vh;height:100dvh}
 .mg-label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mg-count{color:var(--text-dim);font-weight:600;font-size:var(--fs-sm);text-transform:none}
 .model-group-wrap.collapsed .model-group-body{display:none}
-#modelsHead{cursor:pointer;user-select:none}
-#modelsHead:hover{filter:brightness(1.25)}
-#modelsCard.collapsed > .card-inner{display:none}
+#modelsHead,#jobsHead{cursor:pointer;user-select:none}
+#modelsHead:hover,#jobsHead:hover{filter:brightness(1.25)}
+#modelsCard.collapsed > .card-inner,#jobsCard.collapsed > .card-inner{display:none}
 .host-name{font-family:var(--font-mono);font-size:var(--fs-sm);flex:1;min-width:0;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none}
 a.host-name:hover{color:var(--accent);text-decoration:underline}
 .model-item.host-unreachable .host-name{color:var(--text-faint)}   /* dead socket — muted in the model's host list */
@@ -1530,6 +1530,20 @@ body.dragging-image .hist-item{cursor:grabbing}
 <div id="serverroom" class="panel active">
 <div class="grid">
 
+<div class="card" id="jobsCard">
+<h2 id="jobsHead" title="Tap to collapse / expand">Jobs</h2>
+<div class="card-inner">
+<div class="host-tabs">
+<button type="button" class="htab active" data-pane="workers" title="Workers"><i class="bi bi-wrench-adjustable" aria-hidden="true"></i><span class="htab-count" id="cnt-workers">0</span></button></div>
+<div class="filter-row">
+<input type="text" id="hostLookup" placeholder="look up a host — IP or host:port, then Enter" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" title="Type a host address (full ip:port, or just an IP) and press Enter to open its host card. A partial that matches several hosts shows a pick-list. While the Workers tab is open, typing also filters the worker rows live." oninput="applyWorkerFilter()" onkeydown="if(event.key==='Enter'&&this.value.trim()){event.preventDefault();hostLookup(this.value);}">
+</div>
+<div id="pane-workers">
+<div id="paneConnCount" class="conn-count-row"></div>
+<div id="workersList"></div>
+</div>
+</div>
+</div>
 <div class="card" id="modelsCard">
 <h2 id="modelsHead" title="Tap to collapse / expand">Models</h2>
 <div class="card-inner">
@@ -1565,22 +1579,7 @@ body.dragging-image .hist-item{cursor:grabbing}
 <div class="card" id="hostDetailCard" style="display:none">
 <h2 class="hd-head"><span id="hostDetailTitle">Host</span><button type="button" class="hd-close" title="Close" aria-label="Close host detail" onclick="closeHostDetailCard()">&times;</button></h2>
 <div class="card-inner"><div id="hostDetailBody"></div></div>
-</div>
-<div class="card">
-<h2>Jobs</h2>
-<div class="card-inner">
-<div class="host-tabs">
-<button type="button" class="htab active" data-pane="workers" title="Workers"><i class="bi bi-wrench-adjustable" aria-hidden="true"></i><span class="htab-count" id="cnt-workers">0</span></button></div>
-<div class="filter-row">
-<input type="text" id="hostLookup" placeholder="look up a host — IP or host:port, then Enter" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" title="Type a host address (full ip:port, or just an IP) and press Enter to open its host card. A partial that matches several hosts shows a pick-list. While the Workers tab is open, typing also filters the worker rows live." oninput="applyWorkerFilter()" onkeydown="if(event.key==='Enter'&&this.value.trim()){event.preventDefault();hostLookup(this.value);}">
-</div>
-<div id="pane-workers">
-<div id="paneConnCount" class="conn-count-row"></div>
-<div id="workersList"></div>
-</div>
-</div>
-</div>
-</div>
+</div></div>
 </div>
 
 <div id="chat" class="panel">
@@ -2608,6 +2607,17 @@ if(savedPane&&savedPane!=='workers'){var pb=document.querySelector('.htab[data-p
   head.addEventListener('click',function(){
     var c=card.classList.toggle('collapsed');
     try{localStorage.setItem('dyva_models_collapsed',c?'1':'0');}catch(e){}
+  });
+})();
+
+// Same collapse behavior for the Jobs card, remembered independently.
+(function(){
+  var card=document.getElementById('jobsCard'),head=document.getElementById('jobsHead');
+  if(!card||!head)return;
+  try{if(localStorage.getItem('dyva_jobs_collapsed')==='1')card.classList.add('collapsed');}catch(e){}
+  head.addEventListener('click',function(){
+    var c=card.classList.toggle('collapsed');
+    try{localStorage.setItem('dyva_jobs_collapsed',c?'1':'0');}catch(e){}
   });
 })();
 
