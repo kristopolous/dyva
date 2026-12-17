@@ -5164,6 +5164,21 @@ def canon_pattern(pattern):
     return (pattern or "").strip().lower().strip("*").strip()
 
 
+def _model_glob_terms(q):
+    """The model-NAME glob leaves of a (possibly compound) routing query, for the host card's
+    inventory match. Split the ',' fallback chain and '|' union, drop each part's ';facet'
+    host-status predicate (a reputation filter on the serving host, not a name), and keep the
+    non-empty name globs. A plain query returns itself; an all-facet segment contributes nothing.
+    So '!saseo-rich' (whose body is a compound tps-tiered query) matches each member model instead
+    of being globbed whole — which matched no real model name and showed 0 hosts."""
+    terms = []
+    for seg in re.split(r"[,|]", q or ""):
+        name = seg.split(";", 1)[0].strip()   # drop the host-status facet; keep the name glob
+        if name:
+            terms.append(name)
+    return terms
+
+
 _DATA_URL_RE = re.compile(r"^data:([^;,]*?)(;base64)?,(.*)$", re.S)
 
 
@@ -13649,14 +13664,21 @@ async def handle_model_hosts(request):
     # pre-pass find_servers runs — so clicking an alias in the model list drills into the
     # hosts it actually routes to. A no-op when q has no `!` or no aliases are configured.
     q = expand_aliases(q, ALIASES)
-    qpat = canon_pattern(q)
-    # Match by QUERY (glob/substring — the same match_model the router uses), NOT an exact model
-    # name: "qwen3.8" must sweep every qwen3.8 variant across the pool (qwen3.8:27b, qwen3.8-9b-...,
-    # huihui_ai/Qwen3.8-abliterated), not just a host whose list contains literally "qwen3.8". Each
-    # host is kept if ANY of its models matches.
+    # Decompose a COMPOUND body (an alias like !saseo-rich expands to ',' fallbacks, '|' unions and
+    # ';tps' host facets) into its model-name globs and match ANY of them — globbing the whole
+    # string as one pattern matched no real model name and showed 0 hosts. Facets are a routing
+    # quality gate, dropped here so the card lists the full serving inventory (same as a plain
+    # model click). Fall back to the whole query for a degenerate all-facet input.
+    qpats = [canon_pattern(t) for t in _model_glob_terms(q)] or [canon_pattern(q)]
+
+    def _m_any(m):
+        # Match by QUERY (glob/substring — the same match_model the router uses), NOT an exact model
+        # name: "qwen3.8" must sweep every qwen3.8 variant (qwen3.8:27b, qwen3.8-9b-..., Qwen3.8-
+        # abliterated). A host/model is kept if it matches ANY decomposed term.
+        return any(match_model(m, p) for p in qpats)
     srv_models = {s.get("server"): s for s in load_servers()
                   if s.get("server")
-                  and any(match_model(m, qpat) for m in (s.get("models") or []))}
+                  and any(_m_any(m) for m in (s.get("models") or []))}
     # Per-host reputation across the MATCHING models: best state (good>maybe>bad>unknown), and
     # fail_smoke if ANY matching (host, model) failed smoke. Sentinel rows (UNREACHABLE/HONEYPOT
     # keys) never match a real query so match_model skips them. Chunk the host IN-list to stay
@@ -13670,7 +13692,7 @@ async def handle_model_hosts(request):
         for h, m, st, fs in _get_db().execute(
                 f"SELECT host, model, state, fail_smoke FROM host_status "
                 f"WHERE host IN ({ph}) AND {_LIVE_REAL}", tuple(chunk)).fetchall():
-            if not match_model(m, qpat):
+            if not _m_any(m):
                 continue
             if rank.get(st, 0) > rank.get(states.get(h, ""), 0):
                 states[h] = st
@@ -20630,6 +20652,20 @@ def _unique_voice_id(base, existing):
     return f"{base}-{i}"
 
 
+def _audio_src_ext(filename, content_type):
+    """Best-effort source extension (no dot, lowercase) for an uploaded audio part, as the ffmpeg
+    hint. Prefer the filename's extension; fall back to the content-type subtype (audio/webm ->
+    webm, audio/x-wav -> wav). '' when neither says anything — ffmpeg still sniffs the content."""
+    ext = os.path.splitext(filename or "")[1].lstrip(".").lower()
+    if ext:
+        return ext
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if "/" in ct:
+        sub = ct.split("/", 1)[1]
+        return sub[2:] if sub.startswith("x-") else sub
+    return ""
+
+
 def _transcode_to_wav(data, src_ext):
     """Opportunistically convert arbitrary audio bytes to 24kHz mono wav via ffmpeg.
     Returns wav bytes, or None when the input is already wav, ffmpeg is absent, or the
@@ -24356,6 +24392,137 @@ async def handle_add_voice(request):
                               "fish_hosts": _fish_host_count()})
 
 
+# ---- Long-audio chunking: split into overlapping windows, transcribe each, stitch ----------
+STT_CHUNK_WINDOW = 30.0     # seconds per window sent to a host — small enough to upload + fit a model
+STT_CHUNK_STEP = 25.0       # window start stride; WINDOW-STEP = 5s overlap so no word is cut at a seam
+STT_CHUNK_THRESHOLD = 40.0  # only chunk when the clip is longer than this (else one shot)
+STT_CHUNK_CONCURRENCY = 4   # window-races run at once (each still fans out across the pool)
+
+
+def _stt_windows(duration, window=STT_CHUNK_WINDOW, step=STT_CHUNK_STEP):
+    """Overlapping (start, length) windows covering [0, duration]. Consecutive windows overlap by
+    window-step seconds; the final window is clamped to the end, and generation stops as soon as a
+    window reaches `duration`, so there's no redundant tail."""
+    if duration <= 0:
+        return []
+    if duration <= window:
+        return [(0.0, float(duration))]
+    out, start = [], 0.0
+    while True:
+        length = min(window, duration - start)
+        out.append((round(start, 3), round(length, 3)))
+        if start + window >= duration:
+            break
+        start += step
+    return out
+
+
+def _stitch_transcripts(parts):
+    """Join chunk transcripts in order, dropping the word-overlap at each seam. Match the longest
+    normalized (lowercase, punctuation-stripped) word run that is a suffix of what we have and a
+    prefix of the next chunk — different hosts transcribe the 5s overlap with small case/punctuation
+    differences, so the match is normalized but the kept words are the originals. No match => plain
+    concatenation (a little duplication beats dropping real words)."""
+    def _norm(w):
+        return re.sub(r"[^\w]", "", w.lower())
+    out = []
+    for p in parts:
+        w = (p or "").split()
+        if not w:
+            continue
+        if not out:
+            out = w[:]
+            continue
+        best, maxk = 0, min(len(out), len(w), 20)
+        for k in range(maxk, 0, -1):
+            if [_norm(x) for x in out[-k:]] == [_norm(x) for x in w[:k]]:
+                best = k
+                break
+        out += w[best:]
+    return " ".join(out)
+
+
+def _audio_duration_wav(data):
+    """Duration in seconds of audio bytes via ffprobe, or None (no ffprobe / unreadable)."""
+    import tempfile
+    fp = shutil.which("ffprobe")
+    if not fp or not data:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "a")
+            with open(path, "wb") as fh:
+                fh.write(data)
+            r = subprocess.run([fp, "-v", "error", "-show_entries", "format=duration",
+                                "-of", "default=nw=1:nk=1", path], capture_output=True, timeout=30)
+            s = r.stdout.decode("utf-8", "ignore").strip()
+            return float(s) if r.returncode == 0 and s else None
+    except Exception:
+        return None
+
+
+def _slice_wav(data, start, length):
+    """One [start, length]-second window of `data`, cut and re-encoded to 24kHz mono wav with
+    ffmpeg (ffmpeg sniffs the input container, so this works whatever `data` is). None on failure."""
+    import tempfile
+    ff = shutil.which("ffmpeg")
+    if not ff or not data:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            ipath, opath = os.path.join(td, "in"), os.path.join(td, "out.wav")
+            with open(ipath, "wb") as fh:
+                fh.write(data)
+            r = subprocess.run([ff, "-nostdin", "-y", "-ss", f"{start:.3f}", "-t", f"{length:.3f}",
+                                "-i", ipath, "-ar", "24000", "-ac", "1", opath],
+                               capture_output=True, timeout=60)
+            if r.returncode != 0 or not os.path.exists(opath):
+                return None
+            with open(opath, "rb") as fh:
+                return fh.read()
+    except Exception:
+        return None
+
+
+async def _stt_race_blob(session, candidates, audio, language, label):
+    """Race the STT candidates to transcribe ONE audio blob. Returns ((host, text) or None, errors).
+    Shared by the single-shot path and each window of the long-audio chunker."""
+    errors_list = []
+
+    async def attempt(entry, wid, done):
+        host = entry["host"]
+        await broadcast_activity(host, ASR_KEY, "trying", f"trying: {host}@{label}", wid=wid)
+        start = time.time()
+        try:
+            if entry["transport"] == "audio":
+                # audio-input LLM: the clip rides as an OpenAI `input_audio` chat part.
+                text = await _audio_llm_transcribe(session, host, entry["model"], audio, language)
+            else:
+                # fish decodes the container itself; sample_rate is its resample target.
+                text = await _asr_transcribe(session, host, audio, 44100, language)
+        except (_AsrError, asyncio.TimeoutError, aiohttp.ClientError, OSError) as e:
+            err = str(e) or type(e).__name__
+            d = time.time() - start
+            errors_list.append(f"{host}: {err}")
+            await broadcast_activity(host, ASR_KEY, "failed",
+                f"failure: {host}@{label} - {err}", duration=d, wid=wid)
+            if isinstance(e, asyncio.TimeoutError):
+                return timed_out(err)
+            if isinstance(e, (aiohttp.ClientError, OSError)):
+                return unreachable_host(err)
+            return failed(err)
+        d = time.time() - start
+        await broadcast_activity(host, ASR_KEY, "connected",
+            f"success: {host}@{label}", duration=d, wid=wid, rmodel=entry["model"])
+        return accepted((host, text))
+
+    job_wid = await _register_worker(label, len(candidates), lambda: None, kind="speech")
+    result, _stopped, _tried, _tally = await _race_hosts(
+        candidates, attempt, ASR_KEY, job_wid=job_wid, host_of=lambda e: e["host"], label=label)
+    await _unregister_worker(job_wid, ok=bool(result))
+    return result, errors_list
+
+
 async def handle_transcriptions(request):
     """
     OpenAI-compatible speech-to-text
@@ -24385,11 +24552,14 @@ async def handle_transcriptions(request):
     except Exception:
         return web.json_response(err_obj("expected multipart/form-data"), status=400)
     audio, language, rfmt, model = b"", None, "json", ""
+    audio_name, audio_ctype = "", ""
     while True:
         part = await reader.next()
         if part is None:
             break
         if part.name in ("file", "audio"):
+            audio_name = getattr(part, "filename", None) or ""
+            audio_ctype = getattr(part, "headers", None) and part.headers.get("Content-Type", "") or ""
             buf = bytearray()
             while True:
                 chunk = await part.read_chunk()
@@ -24411,6 +24581,16 @@ async def handle_transcriptions(request):
         return web.json_response(
             err_obj("no audio uploaded (multipart field 'file')"), status=400)
 
+    # Accept whatever the client sent — a browser mic's webm/opus, m4a, flac, ogg — by normalizing
+    # to wav with ffmpeg before the race, so the picky audio-input-LLM transport (OpenAI
+    # `input_audio`) and fish both get a container they accept. "Convert if we can": no ffmpeg or
+    # already-wav leaves the bytes untouched (fish decodes most containers itself). Off the event
+    # loop so a slow ffmpeg can't stall the router.
+    _wav = await asyncio.get_running_loop().run_in_executor(
+        None, _transcode_to_wav, audio, _audio_src_ext(audio_name, audio_ctype))
+    if _wav:
+        audio = _wav
+
     # Two transports race together: fish `/v1/asr` (needs msgpack) and audio-input LLMs via
     # chat. A host that can't actually transcribe (model-less fish, an lmstudio build that
     # won't take audio, a model-not-loaded 400) just fails its attempt and the race moves on.
@@ -24425,48 +24605,46 @@ async def handle_transcriptions(request):
         host_service.setdefault(_e["host"], "fish" if _e["transport"] == "fish" else "audio-llm")
 
     session = request.app["session"]
-    label = f"stt: {len(audio) // 1024}KB"
-    errors_list = []
+    loop = asyncio.get_running_loop()
 
-    async def attempt(entry, wid, done):
-        host = entry["host"]
-        await broadcast_activity(host, ASR_KEY, "trying", f"trying: {host}@{label}", wid=wid)
-        start = time.time()
-        try:
-            if entry["transport"] == "audio":
-                # audio-input LLM: the clip rides as an OpenAI `input_audio` chat part.
-                text = await _audio_llm_transcribe(session, host, entry["model"], audio, language)
-            else:
-                # fish decodes the container (wav/mp3/…) itself; sample_rate is its resample
-                # target, so the request's 44100 default is fine for any uploaded file.
-                text = await _asr_transcribe(session, host, audio, 44100, language)
-        except (_AsrError, asyncio.TimeoutError, aiohttp.ClientError, OSError) as e:
-            err = str(e) or type(e).__name__
-            dur = time.time() - start
-            errors_list.append(f"{host}: {err}")
-            await broadcast_activity(host, ASR_KEY, "failed",
-                f"failure: {host}@{label} - {err}", duration=dur, wid=wid)
-            if isinstance(e, asyncio.TimeoutError):
-                return timed_out(err)
-            if isinstance(e, (aiohttp.ClientError, OSError)):
-                return unreachable_host(err)
-            return failed(err)
-        dur = time.time() - start
-        await broadcast_activity(host, ASR_KEY, "connected",
-            f"success: {host}@{label}", duration=dur, wid=wid, rmodel=entry["model"])
-        return accepted((host, text))
+    # Long audio: a many-minute clip is too big to upload to a random pool host (broken pipe /
+    # connect timeout) and too long for most ASR models, so split it into overlapping windows,
+    # race each one, and stitch the transcripts. Short audio takes the single-shot path. Duration
+    # via ffprobe; when it's unavailable we can't chunk and fall through to one shot (old behaviour).
+    dur = await loop.run_in_executor(None, _audio_duration_wav, audio)
+    if dur and dur > STT_CHUNK_THRESHOLD:
+        windows = _stt_windows(dur)
+        n = len(windows)
+        sem = asyncio.Semaphore(STT_CHUNK_CONCURRENCY)
 
-    job_wid = await _register_worker(model or "*", len(candidates), lambda: None, kind="speech")
-    result, _stopped, _tried, _tally = await _race_hosts(
-        candidates, attempt, ASR_KEY, job_wid=job_wid, host_of=lambda e: e["host"], label=label)
-    if not result:
-        await _unregister_worker(job_wid)
-        detail = "; ".join(errors_list[:5]) or "all hosts failed"
-        return web.json_response(err_obj(f"transcription failed: {detail}"), status=502)
-    host, text = result
-    await _unregister_worker(job_wid, ok=True)
-    headers = {"X-Dyva-Host": host, "X-Dyva-Service": host_service.get(host, "audio-llm"),
-               "Access-Control-Expose-Headers": "X-Dyva-Host, X-Dyva-Service"}
+        async def _one(i, wstart, wlen):
+            chunk = await loop.run_in_executor(None, _slice_wav, audio, wstart, wlen)
+            if not chunk:
+                return i, None, None
+            async with sem:
+                res, _errs = await _stt_race_blob(
+                    session, candidates, chunk, language, f"stt {i + 1}/{n} @{int(wstart)}s")
+            return (i, res[0], res[1]) if res else (i, None, None)
+
+        got = sorted(await asyncio.gather(*[_one(i, s, l) for i, (s, l) in enumerate(windows)]))
+        text = _stitch_transcripts([t or "" for (_i, _h, t) in got])
+        used = [h for (_i, h, _t) in got if h]
+        if not text.strip():
+            return web.json_response(
+                err_obj(f"transcription failed: no window transcribed ({n} tried)"), status=502)
+        host = used[0] if used else "chunked"
+        headers = {"X-Dyva-Host": host, "X-Dyva-Service": "chunked",
+                   "X-Dyva-Chunks": f"{len(used)}/{n}",
+                   "Access-Control-Expose-Headers": "X-Dyva-Host, X-Dyva-Service, X-Dyva-Chunks"}
+    else:
+        result, errors_list = await _stt_race_blob(
+            session, candidates, audio, language, f"stt: {len(audio) // 1024}KB")
+        if not result:
+            detail = "; ".join(errors_list[:5]) or "all hosts failed"
+            return web.json_response(err_obj(f"transcription failed: {detail}"), status=502)
+        host, text = result
+        headers = {"X-Dyva-Host": host, "X-Dyva-Service": host_service.get(host, "audio-llm"),
+                   "Access-Control-Expose-Headers": "X-Dyva-Host, X-Dyva-Service"}
     if rfmt == "text":
         return web.Response(text=text, headers=headers, content_type="text/plain")
     out = {"text": text}

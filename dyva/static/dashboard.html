@@ -1456,6 +1456,19 @@ body.dragging-image .hist-item{cursor:grabbing}
 .tts-addvoice-status{font-size:var(--fs-xs);min-height:1em}
 .tts-addvoice-status.err{color:var(--err)}
 .tts-addvoice-status.ok{color:var(--accent)}
+/* STT (Transcribe) panel */
+.stt-rec{display:flex;align-items:center;gap:var(--sp-3);margin-bottom:var(--sp-3)}
+.stt-recbtn{font:inherit;padding:var(--sp-2) var(--sp-4);border-radius:var(--r-md);background:var(--surface);color:var(--text);border:1px solid var(--border);cursor:pointer}
+.stt-recbtn:hover{border-color:var(--border-hover)}
+.stt-recbtn.recording{background:var(--err,#e5484d);border-color:var(--err,#e5484d);color:#fff}
+.stt-rectime{font-variant-numeric:tabular-nums;color:var(--text-dim);font-size:var(--fs-sm)}
+.stt-filelabel{display:inline-flex;align-items:center;padding:var(--sp-3);border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface);color:var(--text-2);font-size:var(--fs-md);cursor:pointer}
+.stt-filelabel:hover{background:var(--accent-bg);color:var(--text)}
+.stt-audio{margin:var(--sp-3) 0}
+.stt-optional{color:var(--text-faint);font-weight:400}
+.stt-hint{font-size:var(--fs-xs);color:var(--text-dim);margin-top:var(--sp-2)}
+.stt-transcript{white-space:pre-wrap;line-height:1.5;color:var(--text);font-size:1rem}
+.stt-outrow{display:flex;align-items:center;gap:var(--sp-3);margin-top:var(--sp-3);flex-wrap:wrap}
 .hist-item{position:relative;display:flex;gap:10px;align-items:center;cursor:zoom-in;border:1px solid var(--border);border-radius:var(--r-lg);padding:var(--sp-2);background:var(--bg-sunken-alt)}
 .hist-item:hover{border-color:var(--border-accent)}
 .hist-del{position:absolute;top:2px;right:var(--sp-1);color:var(--border-hover);cursor:pointer;font-size:var(--fs-xs);line-height:1;padding:2px 5px;border-radius:var(--r-sm);z-index:2}
@@ -1804,6 +1817,11 @@ body.dragging-image .hist-item{cursor:grabbing}
 </div>
 
 <div class="media-pane" id="mediapane-speech">
+<div class="mode-toggle" id="speechMode" role="tablist">
+  <button type="button" class="mode-btn active" data-speechmode="tts" role="tab">Speak</button>
+  <button type="button" class="mode-btn" data-speechmode="stt" role="tab">Transcribe</button>
+</div>
+<div id="speechsub-tts">
 <div class="studio">
 <div class="studio-ctl">
 <div class="field prompt-main">
@@ -1835,6 +1853,30 @@ body.dragging-image .hist-item{cursor:grabbing}
   <button type="button" id="ttsHistPrev" class="pager-btn" title="Newer">&#8249;</button>
   <span id="ttsHistPageInfo" class="pager-info"></span>
   <button type="button" id="ttsHistNext" class="pager-btn" title="Older">&#8250;</button>
+</div>
+</div>
+</div>
+</div>
+<div id="speechsub-stt" style="display:none">
+<div class="studio">
+<div class="studio-ctl">
+<div class="stt-rec" id="sttRec">
+<button type="button" id="sttRecBtn" class="stt-recbtn">Record</button>
+<span id="sttRecTime" class="stt-rectime">0:00</span>
+</div>
+<div class="field">
+<label class="stt-filelabel"><input id="sttFile" type="file" accept="audio/*" hidden><span id="sttFileText">Choose an audio file&#8230;</span></label>
+</div>
+<div id="sttAudio" class="stt-audio"></div>
+<div class="field">
+<label for="sttLang">Language <span class="stt-optional">(optional)</span></label>
+<input id="sttLang" type="text" placeholder="auto &#8212; e.g. en, es, ja" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+</div>
+<button id="sttGo" class="studio-go" disabled>Transcribe</button>
+<div id="sttHint" class="stt-hint"></div>
+</div>
+<div class="studio-out">
+<div id="sttResult" class="media-result"></div>
 </div>
 </div>
 </div>
@@ -9857,6 +9899,105 @@ async function generateSpeech(){
   finally{btn.disabled=false;delete activeMediaStatus['tts'];hideSnack()}
 }
 document.getElementById('ttsGenerate').addEventListener('click',generateSpeech);
+
+// ---- Speech sub-tab: Speak (TTS) <-> Transcribe (STT) ----
+(function(){
+  var toggle=document.getElementById('speechMode'); if(!toggle)return;
+  toggle.addEventListener('click',function(e){
+    var b=e.target.closest('[data-speechmode]'); if(!b)return;
+    var mode=b.getAttribute('data-speechmode');
+    toggle.querySelectorAll('.mode-btn').forEach(function(x){x.classList.toggle('active',x===b)});
+    var tts=document.getElementById('speechsub-tts'),stt=document.getElementById('speechsub-stt');
+    if(tts)tts.style.display=mode==='tts'?'':'none';
+    if(stt)stt.style.display=mode==='stt'?'':'none';
+  });
+})();
+
+// ---- STT (Transcribe): mic record + file upload -> /v1/audio/transcriptions ----
+// The server normalizes any container to wav with ffmpeg, so we send whatever MediaRecorder or
+// the file picker gives us (webm/opus, m4a, flac, …) without caring about the format here.
+var _sttBlob=null,_sttName='',_sttRecorder=null,_sttChunks=[],_sttTimer=null,_sttT0=0,_sttUrl='';
+function _sttFmt(s){s=Math.floor(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
+function _sttStopTimer(){if(_sttTimer){clearInterval(_sttTimer);_sttTimer=null;}}
+function _sttSetAudio(blob,name){
+  _sttBlob=blob;_sttName=name||'audio';
+  var go=document.getElementById('sttGo');if(go)go.disabled=!blob;
+  var box=document.getElementById('sttAudio');if(!box)return;
+  if(_sttUrl){URL.revokeObjectURL(_sttUrl);_sttUrl='';}
+  box.innerHTML='';
+  if(blob){_sttUrl=URL.createObjectURL(blob);box.appendChild(_mediaPlayer(_sttUrl));}   // hear it before transcribing
+}
+async function _sttStartRec(btn){
+  try{
+    var stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    _sttChunks=[];
+    var mr=new MediaRecorder(stream);_sttRecorder=mr;
+    mr.ondataavailable=function(ev){if(ev.data&&ev.data.size)_sttChunks.push(ev.data);};
+    mr.onstop=function(){
+      stream.getTracks().forEach(function(t){t.stop();});
+      var type=(_sttChunks[0]&&_sttChunks[0].type)||mr.mimeType||'audio/webm';
+      var ext=((type.split('/')[1]||'webm').split(';')[0])||'webm';
+      _sttSetAudio(new Blob(_sttChunks,{type:type}),'recording.'+ext);
+      btn.classList.remove('recording');btn.textContent='Record';_sttStopTimer();
+    };
+    mr.start();
+    btn.classList.add('recording');btn.textContent='Stop';
+    _sttT0=Date.now();
+    var tEl=document.getElementById('sttRecTime');
+    _sttTimer=setInterval(function(){if(tEl)tEl.textContent=_sttFmt((Date.now()-_sttT0)/1000);},250);
+  }catch(ex){_mediaError(document.getElementById('sttResult'),'mic error: '+(ex.message||ex.name));}
+}
+function _sttToggleRec(){
+  var btn=document.getElementById('sttRecBtn');
+  if(_sttRecorder&&_sttRecorder.state==='recording'){_sttRecorder.stop();_sttRecorder=null;}
+  else{_sttStartRec(btn);}
+}
+async function sttTranscribe(){
+  var out=document.getElementById('sttResult'),go=document.getElementById('sttGo');
+  if(!_sttBlob){_mediaError(out,'nothing to transcribe — record or choose a file');return;}
+  var fd=new FormData();
+  fd.append('file',_sttBlob,_sttName);
+  var lang=(document.getElementById('sttLang').value||'').trim();
+  if(lang)fd.append('language',lang);
+  go.disabled=true;out.innerHTML='';
+  showSnack('finding a transcription host…');activeMediaStatus['stt']=snackStatus;
+  try{
+    var r=await fetch('v1/audio/transcriptions',{method:'POST',body:fd});
+    if(!r.ok){_mediaError(out,await _errText(r));return;}
+    var data=await r.json();
+    var text=data&&(data.text!==undefined?data.text:data);
+    if(typeof text!=='string')text=text?JSON.stringify(text):'';
+    out.innerHTML='';
+    var box=document.createElement('div');box.className='stt-transcript';
+    box.textContent=text||'(no speech detected)';
+    out.appendChild(box);
+    var row=document.createElement('div');row.className='stt-outrow';
+    var cp=document.createElement('button');cp.type='button';cp.className='pager-btn';cp.textContent='Copy';
+    cp.addEventListener('click',function(){_copyText(text).then(function(ok){cp.textContent=ok?'Copied':'Copy failed';setTimeout(function(){cp.textContent='Copy';},1200);});});
+    row.appendChild(cp);
+    var provHost=r.headers.get('X-Dyva-Host')||'',provNode=r.headers.get('X-Dyva-Node')||'';
+    if(provHost){var pv=document.createElement('span');pv.className='tts-prov';pv.textContent=provHost+(provNode?' · '+provNode:'');row.appendChild(pv);}
+    out.appendChild(row);
+  }catch(ex){_mediaError(out,ex.message)}
+  finally{go.disabled=!_sttBlob;delete activeMediaStatus['stt'];hideSnack();}
+}
+(function(){
+  var recBtn=document.getElementById('sttRecBtn'),file=document.getElementById('sttFile'),
+      go=document.getElementById('sttGo'),rec=document.getElementById('sttRec'),
+      hint=document.getElementById('sttHint'),ftext=document.getElementById('sttFileText');
+  if(!go)return;
+  // Mic capture needs a secure origin (https/localhost). On the plain-http proxy there's no
+  // getUserMedia, so hide the recorder and keep file upload, which works everywhere.
+  var canRec=!!(window.isSecureContext&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.MediaRecorder);
+  if(canRec){recBtn.addEventListener('click',_sttToggleRec);}
+  else if(rec){rec.style.display='none';if(hint)hint.textContent='Recording needs a secure (https) connection — upload an audio file instead.';}
+  if(file)file.addEventListener('change',function(){
+    var f=this.files&&this.files[0];if(!f)return;
+    if(ftext)ftext.textContent=f.name;
+    _sttSetAudio(f,f.name);
+  });
+  go.addEventListener('click',sttTranscribe);
+})();
 
 // A themed audio player. Native controls can't be styled portably, so this
 // drives a hidden <audio> and paints its own transport from the site's tokens.
