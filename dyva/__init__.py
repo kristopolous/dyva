@@ -21170,30 +21170,56 @@ class _AsrError(Exception):
     pass
 
 
-def _find_asr_hosts():
-    """Discovered fish-speech hosts advertising the `asr` capability, best-first by the
-    same reputation tiering + 👍/👎 rerank + idle-spread the TTS race uses, so a 👎 on one
-    sinks it like any other host. Entry is the bare host string."""
+def _asr_rank_hosts(hosts):
+    """Order STT hosts best-first by ASR reputation (tier + 👍/👎 rerank + idle-spread), so a host
+    that reliably fails STT (auth-walled, model-less, can't eat audio) sinks to the BACK of every
+    chunk's race instead of being re-tried first each time — a bad or unreachable ASR mark lands it
+    in TIER_BAD, and the mark is reversible so a recovered host climbs back. Dedup, stable order."""
     marks = load_marks()
     last = get_last(ASR_KEY)
     last_host = last[0] if last and last[0] else None
     rr = rerank_scores()
-    hosts = []
-    for s in load_servers():
-        if s.get("service") != "fish":
-            continue
-        host = s.get("server")
-        if host and "asr" in (s.get("capabilities") or []):
-            hosts.append(host)
+    uniq = list(dict.fromkeys(h for h in hosts if h))
 
     def rank(h):
         return _rerank_prio(capability_tier(h, ASR_KEY, marks, last_host),
                             rr.get(_norm_host(h), 0))
+    uniq.sort(key=rank)
+    order = {h: i for i, h in enumerate(_idle_first(uniq))}
+    uniq.sort(key=lambda h: order.get(h, 0))
+    return uniq
 
-    hosts.sort(key=rank)
-    order = {h: i for i, h in enumerate(_idle_first(hosts))}
-    hosts.sort(key=lambda h: order.get(h, 0))
-    return hosts
+
+# STT failure taxonomy (see test_stt_failure_class). PERMANENT = the host can never serve this
+# request (auth wall, no input_audio support, model-less / wrong model, vllm sans audio) -> mark it
+# bad so it drops out. TRANSIENT = our upload died (broken pipe / server disconnected) -> that's us,
+# don't penalise the host. Everything else (connect failure, timeout, 5xx) takes the existing path.
+_ASR_PERMANENT_RE = re.compile(
+    r"image_url"                                         # host only accepts text/image_url parts
+    r"|vllm\[audio\]"                                    # vllm built without audio support
+    r"|asr_model|ModelManager"                           # model-less fish
+    r"|invalid model identifier|valid downloaded model"  # requested model not on the host
+    r"|invalid_api_key|authorization|authentication"     # auth-walled
+    r"|\bHTTP 40[13]\b", re.I)
+_ASR_TRANSIENT_RE = re.compile(r"broken pipe|server disconnected|connection reset|errno 32", re.I)
+
+
+def _asr_fail_class(err):
+    e = err or ""
+    if _ASR_TRANSIENT_RE.search(e):
+        return "transient"
+    if _ASR_PERMANENT_RE.search(e):
+        return "permanent"
+    return "other"
+
+
+def _find_asr_hosts():
+    """Discovered fish-speech hosts advertising the `asr` capability, best-first by ASR reputation
+    (a reversible 👎 sinks one). Entry is the bare host string."""
+    hosts = [s.get("server") for s in load_servers()
+             if s.get("service") == "fish" and s.get("server")
+             and "asr" in (s.get("capabilities") or [])]
+    return _asr_rank_hosts(hosts)
 
 
 def _asr_lang(language):
@@ -21289,20 +21315,21 @@ def _is_audio_llm_model(name):
 
 
 def _find_audio_llm_hosts():
-    """(host, model) pairs for pool LLM hosts whose model looks audio-input capable.
-    Feed order; the mixed-transport race + reputation handle ranking and demote failures."""
-    out = []
+    """(host, model) pairs for pool LLM hosts whose model looks audio-input capable, best-first by
+    ASR reputation so a host that can't actually eat audio (an lmstudio build, a model-not-loaded
+    400, an auth wall) sinks to the back once it's failed, instead of fronting every chunk's race."""
+    model_of = {}
     for s in load_servers():
         if s.get("service") not in _AUDIO_LLM_SERVICES:
             continue
         host = s.get("server") or (("http://" + s["host"]) if s.get("host") else None)
-        if not host:
+        if not host or host in model_of:
             continue
         for m in (s.get("models") or []):
             if _is_audio_llm_model(m):
-                out.append((host, m))
+                model_of[host] = m
                 break
-    return out
+    return [(h, model_of[h]) for h in _asr_rank_hosts(list(model_of))]
 
 
 def _strip_transcript_preamble(text):
@@ -24506,6 +24533,12 @@ async def _stt_race_blob(session, candidates, audio, language, label):
             errors_list.append(f"{host}: {err}")
             await broadcast_activity(host, ASR_KEY, "failed",
                 f"failure: {host}@{label} - {err}", duration=d, wid=wid)
+            kind = _asr_fail_class(err)
+            if kind == "transient":
+                return skip(err)          # our upload died (broken pipe / disconnect) — not the host's fault
+            if kind == "permanent":
+                add_bad(host, ASR_KEY, kind="asr", reason=err[:120])   # do not race further — sink it
+                return failed(err)
             if isinstance(e, asyncio.TimeoutError):
                 return timed_out(err)
             if isinstance(e, (aiohttp.ClientError, OSError)):
