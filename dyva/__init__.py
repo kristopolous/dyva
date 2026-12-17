@@ -3633,7 +3633,16 @@ _STRUCTURAL_FAIL_RE = re.compile(
     # "status 401: …"; the comfy/a1111 image path phrases it "HTTP 401" (e.g. "/models/checkpoints
     # HTTP 401") — match BOTH so an auth-gated image host is excluded just like a text one.
     r"|status 40[13]\b"
-    r"|HTTP 40[13]\b",
+    r"|HTTP 40[13]\b"
+    # STT host incapabilities (speech-to-text race): a build/model that can NEVER serve audio.
+    # "must have a 'type' field ... 'text' or 'image_url'" = no input_audio support; vllm[audio] =
+    # vllm built without audio; asr_model = model-less fish; "invalid model identifier" = the audio
+    # model isn't downloaded on that host. Permanent for the (host, asr) pair; a later success flips
+    # it back out of 'bad'.
+    r"|must have a 'type' field"
+    r"|vllm\[audio\]"
+    r"|asr_model"
+    r"|invalid model identifier",
     re.I)
 
 
@@ -21171,15 +21180,19 @@ class _AsrError(Exception):
 
 
 def _asr_rank_hosts(hosts):
-    """Order STT hosts best-first by ASR reputation (tier + 👍/👎 rerank + idle-spread), so a host
-    that reliably fails STT (auth-walled, model-less, can't eat audio) sinks to the BACK of every
-    chunk's race instead of being re-tried first each time — a bad or unreachable ASR mark lands it
-    in TIER_BAD, and the mark is reversible so a recovered host climbs back. Dedup, stable order."""
+    """Best-first STT host order with the structurally-incompatible hosts HARD-EXCLUDED. A host
+    whose recorded ASR failure is structural (auth-walled, model-less, can't eat audio, wrong model)
+    is dropped entirely via load_incompatible() — it will never work, so it's not even a last-resort
+    candidate that gets re-raced every chunk; a later success flips it back out of 'bad'. The rest
+    are ordered by ASR reputation (tier + 👍/👎 rerank + idle-spread). Dedup, stable order."""
     marks = load_marks()
     last = get_last(ASR_KEY)
     last_host = last[0] if last and last[0] else None
     rr = rerank_scores()
-    uniq = list(dict.fromkeys(h for h in hosts if h))
+    incompat = load_incompatible()
+    akey = canon_pattern(ASR_KEY)
+    uniq = [h for h in dict.fromkeys(h for h in hosts if h)
+            if f"{h} {akey}" not in incompat]
 
     def rank(h):
         return _rerank_prio(capability_tier(h, ASR_KEY, marks, last_host),
@@ -21190,17 +21203,11 @@ def _asr_rank_hosts(hosts):
     return uniq
 
 
-# STT failure taxonomy (see test_stt_failure_class). PERMANENT = the host can never serve this
-# request (auth wall, no input_audio support, model-less / wrong model, vllm sans audio) -> mark it
-# bad so it drops out. TRANSIENT = our upload died (broken pipe / server disconnected) -> that's us,
-# don't penalise the host. Everything else (connect failure, timeout, 5xx) takes the existing path.
-_ASR_PERMANENT_RE = re.compile(
-    r"image_url"                                         # host only accepts text/image_url parts
-    r"|vllm\[audio\]"                                    # vllm built without audio support
-    r"|asr_model|ModelManager"                           # model-less fish
-    r"|invalid model identifier|valid downloaded model"  # requested model not on the host
-    r"|invalid_api_key|authorization|authentication"     # auth-walled
-    r"|\bHTTP 40[13]\b", re.I)
+# STT failure taxonomy (see test_stt_failure_class). TRANSIENT = our upload died (broken pipe /
+# server disconnected) -> that's us, don't penalise the host. PERMANENT = a STRUCTURAL host
+# incapability (auth wall, no input_audio, model-less / wrong model, vllm sans audio): the shared
+# _STRUCTURAL_FAIL_RE condemns it to state='bad', so add_bad + load_incompatible() hard-exclude the
+# (host, asr) pair until a later success flips it back. Everything else takes the existing path.
 _ASR_TRANSIENT_RE = re.compile(r"broken pipe|server disconnected|connection reset|errno 32", re.I)
 
 
@@ -21208,7 +21215,7 @@ def _asr_fail_class(err):
     e = err or ""
     if _ASR_TRANSIENT_RE.search(e):
         return "transient"
-    if _ASR_PERMANENT_RE.search(e):
+    if _STRUCTURAL_FAIL_RE.search(e):
         return "permanent"
     return "other"
 
