@@ -21190,9 +21190,10 @@ def _asr_rank_hosts(hosts):
     last_host = last[0] if last and last[0] else None
     rr = rerank_scores()
     incompat = load_incompatible()
+    cooling = load_unreachable_cooling()     # dead-socket hosts still inside the unreachable cooldown
     akey = canon_pattern(ASR_KEY)
     uniq = [h for h in dict.fromkeys(h for h in hosts if h)
-            if f"{h} {akey}" not in incompat]
+            if f"{h} {akey}" not in incompat and h not in cooling]
 
     def rank(h):
         return _rerank_prio(capability_tier(h, ASR_KEY, marks, last_host),
@@ -21203,19 +21204,15 @@ def _asr_rank_hosts(hosts):
     return uniq
 
 
-# STT failure taxonomy (see test_stt_failure_class). TRANSIENT = our upload died (broken pipe /
-# server disconnected) -> that's us, don't penalise the host. PERMANENT = a STRUCTURAL host
-# incapability (auth wall, no input_audio, model-less / wrong model, vllm sans audio): the shared
-# _STRUCTURAL_FAIL_RE condemns it to state='bad', so add_bad + load_incompatible() hard-exclude the
-# (host, asr) pair until a later success flips it back. Everything else takes the existing path.
-_ASR_TRANSIENT_RE = re.compile(r"broken pipe|server disconnected|connection reset|errno 32", re.I)
-
-
+# STT failure classes (see test_stt_failure_class). PERMANENT = a STRUCTURAL host incapability
+# (auth wall, no input_audio, model-less / wrong model, vllm sans audio): the shared
+# _STRUCTURAL_FAIL_RE condemns it to state='bad', so add_bad + load_incompatible() HARD-exclude the
+# (host, asr) pair until a later success flips it back. OTHER = everything else — a dropped socket
+# (broken pipe / server disconnected), a connect failure, a timeout, a transient 5xx — none of
+# which is condemned; the attempt circuit-breaks a dead socket (soft unreachable cooldown) or
+# soft-retries, so a reversible blip never permanently blacklists a host.
 def _asr_fail_class(err):
-    e = err or ""
-    if _ASR_TRANSIENT_RE.search(e):
-        return "transient"
-    if _STRUCTURAL_FAIL_RE.search(e):
+    if _STRUCTURAL_FAIL_RE.search(err or ""):
         return "permanent"
     return "other"
 
@@ -24525,6 +24522,8 @@ async def _stt_race_blob(session, candidates, audio, language, label):
 
     async def attempt(entry, wid, done):
         host = entry["host"]
+        if _recently_unreachable(host):
+            return skip("recently unreachable")   # a peer chunk just found this socket dead — don't re-probe
         await broadcast_activity(host, ASR_KEY, "trying", f"trying: {host}@{label}", wid=wid)
         start = time.time()
         try:
@@ -24540,15 +24539,17 @@ async def _stt_race_blob(session, candidates, audio, language, label):
             errors_list.append(f"{host}: {err}")
             await broadcast_activity(host, ASR_KEY, "failed",
                 f"failure: {host}@{label} - {err}", duration=d, wid=wid)
-            kind = _asr_fail_class(err)
-            if kind == "transient":
-                return skip(err)          # our upload died (broken pipe / disconnect) — not the host's fault
-            if kind == "permanent":
-                add_bad(host, ASR_KEY, kind="asr", reason=err[:120])   # do not race further — sink it
+            if _asr_fail_class(err) == "permanent":
+                add_bad(host, ASR_KEY, kind="asr", reason=err[:200])   # structural — hard-exclude it
                 return failed(err)
             if isinstance(e, asyncio.TimeoutError):
                 return timed_out(err)
             if isinstance(e, (aiohttp.ClientError, OSError)):
+                # the socket dropped/refused (broken pipe, server disconnected, connect fail): one
+                # host dropping our upload on every chunk is the HOST, not our network — circuit-break
+                # it (soft, reversible unreachable cooldown) and memo the dead socket so the other
+                # concurrent chunks skip this corpse instead of each re-probing it.
+                _note_connect_fail(host)
                 return unreachable_host(err)
             return failed(err)
         d = time.time() - start

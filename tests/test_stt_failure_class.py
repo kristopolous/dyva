@@ -1,13 +1,14 @@
 """STT failures are classified so the race treats hosts correctly — pytest.
 
-Racing thousands of random hosts turns up three very different failures, and they must not be
-treated alike:
+Racing thousands of random hosts turns up two kinds of failure that must be handled very
+differently:
   - PERMANENT: the host can never serve STT (auth-walled, no input_audio support, model-less,
-    wrong/undownloaded model, vllm built without audio). "Do not race further" — mark it bad so
-    it sinks to the back and drops out until the (reversible) mark ages.
-  - TRANSIENT: our own upload died mid-flight (broken pipe, server disconnected). That's us, not
-    the host — do NOT penalize it.
-  - OTHER: a connect failure or timeout — handled by the existing unreachable/timed-out paths.
+    wrong/undownloaded model, vllm built without audio). It matches _STRUCTURAL_FAIL_RE, so add_bad
+    condemns it to state='bad' and load_incompatible() HARD-excludes it until a later success.
+  - OTHER: everything else — a dropped socket (broken pipe / server disconnected), a connect
+    failure, a timeout, a transient 5xx. None of these is condemned; the attempt circuit-breaks a
+    dead socket (soft, reversible unreachable cooldown) or soft-retries. A reversible blip must
+    NEVER permanently blacklist a host, so these must not classify as 'permanent'.
 `_asr_fail_class` is the pure classifier.
 """
 import os
@@ -31,13 +32,11 @@ def test_permanent_host_incapabilities():
         assert dyva._asr_fail_class(e) == "permanent", e
 
 
-def test_transient_our_side_failures():
-    for e in ["[Errno 32] Broken pipe", "Server disconnected", "Connection reset by peer"]:
-        assert dyva._asr_fail_class(e) == "transient", e
-
-
-def test_other_failures_pass_through():
-    for e in ["Cannot connect to host 1.2.3.4:1234 ssl:default [Connect call failed ('1.2.3.4', 1234)]",
+def test_connection_failures_are_not_permanent():
+    # Dropped sockets, connect failures and timeouts are reversible — they must NOT be condemned as
+    # permanent (that would hard-blacklist the host). They take the soft circuit-break / retry path.
+    for e in ["[Errno 32] Broken pipe", "Server disconnected", "Connection reset by peer",
+              "Cannot connect to host 1.2.3.4:1234 ssl:default [Connect call failed ('1.2.3.4', 1234)]",
               "TimeoutError", "HTTP 503: queue full", ""]:
         assert dyva._asr_fail_class(e) == "other", e
 
