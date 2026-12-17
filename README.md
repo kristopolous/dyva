@@ -15,10 +15,9 @@
 Just do this:
 ```
 Base URL: https://9ol.es/11434
-Model: qwen3.8
+Model: qwen4
 ```
 
-(Don't make me pull it...)
 
 #### Read on. The docs are human written.
 
