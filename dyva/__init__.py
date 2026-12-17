@@ -390,13 +390,20 @@ WORKER_COUNT = 10
 # pool is raced alongside it; first to produce wins, the loser is dropped.
 # Caps the wait on a dead-but-connected favourite. 0 disables (race at once).
 HEDGE_DELAY = 15
-# Opt-in sub-phase of the hedge lead: if the warm/sticky host hasn't opened a TCP socket within
-# this many seconds, release the insurance pool early. The warm attempt is NEVER cancelled — it
-# keeps running and can still win. None = the full hedge lead (today's behaviour: no early
-# release); a value >= the hedge lead also no-ops (the lead ends first). Purely a transport
-# fact (did a socket open), never a judgment about the model. Surfaced as a segment of the
-# hedge lead in the settings race schematic, so the two phases are visible, not hidden.
+# Sub-phase of the hedge lead: if the warm/sticky host hasn't opened a TCP socket within this many
+# seconds, release the insurance pool early. The warm attempt is NEVER cancelled — it keeps running
+# and can still win. An operator OVERRIDE: a value >= the hedge lead no-ops (the lead ends first);
+# 0 = no exclusive window (race at once). None means "use HEDGE_CONNECT_FLOOR" — the bailout is
+# always armed (see _connect_grace), because a warm-by-history host that has gone unreachable and
+# hangs on connect would otherwise hold the WHOLE pool for the entire hedge window, and a client
+# with less patience than that window gets "no host" after trying one dead host out of thousands.
+# Purely a transport fact (did a socket open), never a judgment about the model. Surfaced as a
+# segment of the hedge lead in the settings race schematic, so the two phases are visible.
 WARM_CONNECT_WAIT = None
+# Always-on floor for the connect-stall bailout above when WARM_CONNECT_WAIT is unset. A live warm
+# host opens a TCP socket in well under a second regardless of load (accepting the connection is
+# cheap; any queue is AFTER the accept), so no-socket-by-here means unreachable, not merely busy.
+HEDGE_CONNECT_FLOOR = 2.0
 # Expected INPUT prefill rate (tokens/second) — how fast a capable host is ASSUMED to
 # chew through the prompt before the first output token. It's the scaling ratio that
 # turns prompt size into expected prefill time, which sets the per-attempt budget
@@ -8106,18 +8113,20 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
                 # permit is still frozen at 1, so this is the real failover trigger.
                 if race_log and race_log[0].get("outcome") not in (None, V_ACCEPTED):
                     break
-                # Opt-in (warm_connect_wait < hedge lead): the warm host still hasn't opened a
-                # socket (connect_time None) after the configured connect wait — release the
-                # insurance pool early. The warm attempt is NOT cancelled; it keeps running and
-                # can still win. Pure transport fact (no socket yet), never a content judgment.
-                if (WARM_CONNECT_WAIT is not None and time.time() - t0 >= WARM_CONNECT_WAIT
-                        and race_log and race_log[0].get("connect_time") is None
-                        and race_log[0].get("outcome") is None):
+                # The warm lead still hasn't opened a socket (connect_time None) within the connect
+                # grace — release the insurance pool early so a warm-by-history host that has gone
+                # unreachable can't hold the WHOLE pool for the full hedge window (the "no host
+                # after 5s, tried 1 of thousands" stall). Always armed: _connect_grace() falls back
+                # to HEDGE_CONNECT_FLOOR when WARM_CONNECT_WAIT is unset. The warm attempt is NOT
+                # cancelled; it keeps running and can still win. Transport fact, never a judgment.
+                _grace = _connect_grace()
+                if race_log and _warm_lead_stalled(time.time() - t0, _grace,
+                        race_log[0].get("connect_time"), race_log[0].get("outcome")):
                     _hedge_cut[0] = "connect_wait"
                     _wh = race_log[0].get("host")
                     with contextlib.suppress(Exception):
                         await broadcast_activity(_wh, label or key, "warming",
-                            f"warm host {_wh} no TCP connect in {WARM_CONNECT_WAIT:.0f}s — "
+                            f"warm host {_wh} no TCP connect in {_grace:.0f}s — "
                             f"racing insurance pool (warm host still running)", wid=wwid)
                     break
                 await asyncio.sleep(0.1)
@@ -9303,6 +9312,20 @@ def _lead_is_warm(servers, warm):
         return False
     prio, host = servers[0][0], servers[0][1]
     return (host in warm and prio < TIER_BAD) or prio in (TIER_PREFER, TIER_LAST)
+
+
+def _connect_grace():
+    """Seconds a solo warm lead gets to open a TCP socket before the insurance pool is released.
+    The operator's WARM_CONNECT_WAIT when set (0 included — race at once), else the always-on
+    HEDGE_CONNECT_FLOOR. Never None, so the connect-stall bailout is always armed."""
+    return WARM_CONNECT_WAIT if WARM_CONNECT_WAIT is not None else HEDGE_CONNECT_FLOOR
+
+
+def _warm_lead_stalled(elapsed, grace, connect_time, outcome):
+    """True when a solo warm lead has opened NO TCP socket (connect_time None) within `grace`s and
+    hasn't resolved (outcome None) — release the pool so a dead/unreachable warm host can't hold it
+    for the full hedge window. A resolved lead is handled by the failure/accept break, not here."""
+    return elapsed >= grace and connect_time is None and outcome is None
 
 
 async def _race_servers(session, model, servers, payload, do_stream, endpoint="/api/chat", remote=None, caps=None, job_wid=None, hedge_delay=0):
