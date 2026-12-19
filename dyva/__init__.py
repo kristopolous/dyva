@@ -2447,10 +2447,12 @@ BUILTIN_SOURCES = [
         "name": "forrany",
         "url": "https://raw.githubusercontent.com/forrany/Awesome-Ollama-Server/refs/heads/main/public/data.json",
     },
-    {
-        "name": "spider",
-        "url": "https://raw.githubusercontent.com/PuddinCat/OllamaSpider/refs/heads/main/url_models.json",
-    },
+    # Disabled 2026-12-17: PuddinCat/OllamaSpider's url_models.json hasn't updated in
+    # over a month — stale feed. Re-enable by uncommenting if it comes back to life.
+    # {
+    #     "name": "spider",
+    #     "url": "https://raw.githubusercontent.com/PuddinCat/OllamaSpider/refs/heads/main/url_models.json",
+    # },
     {
         "name": "happyshua",
         "url": "https://raw.githubusercontent.com/happyshua/ollamalist/refs/heads/main/output_with_models.csv",
@@ -4304,25 +4306,6 @@ def mark_ctx_limit(host, model, n_ctx):
         db.commit()
     except Exception as e:
         log.debug(f"mark_ctx_limit failed: {e}")
-
-
-def mark_overflow(host, model, prompt_tokens):
-    """A 0-char done_reason='length' drop: the host couldn't answer a prompt of
-    `prompt_tokens`, so its effective ceiling is at/below that. Lower ctx_limit toward it
-    (MIN — never RAISES an existing lower ceiling), soft + reversible like mark_ctx_limit;
-    cleared by clear_ctx_limit on the next success at that size. No reputation mark."""
-    if not prompt_tokens:
-        return
-    try:
-        db = _get_db()
-        db.execute(
-            "INSERT INTO host_status(host,model,state,ctx_limit) VALUES(?,?, 'unknown', ?)"
-            " ON CONFLICT(host,model) DO UPDATE SET"
-            " ctx_limit=MIN(COALESCE(ctx_limit, excluded.ctx_limit), excluded.ctx_limit)",
-            (host, model, int(prompt_tokens)))
-        db.commit()
-    except Exception as e:
-        log.debug(f"mark_overflow failed: {e}")
 
 
 def mark_empty_length(host, model):
@@ -10942,9 +10925,14 @@ async def _stream_chat_failover(request, session, model, servers, opayload,
                 f"{host} returned an empty response but reported hitting its length limit "
                 f"— it won't answer a prompt this size; trying another host", wid=job_wid)
             mark_empty_length(host, full)   # observational tally — see the column note
-            # ...and now act on it: the host couldn't answer a prompt this big, so lower its
-            # ctx_limit toward that size (soft, self-healing) — big requests stop re-racing into it.
-            mark_overflow(host, full, (_workers.get(job_wid) or {}).get("prompt_est"))
+            # Fail this host over for THIS request (below), but DON'T persist a ctx_limit from a
+            # 0-char 'length' drop. That signal is weak and often transient (a cold / busy /
+            # warming host, a momentarily small loaded window), and recording it as a ceiling was
+            # a net loss: it pinned ctx_limit BELOW the host's own proven max_ok, and the fit
+            # filter then excluded the host from the very races whose success would have cleared
+            # it — a deadlock that stranded proven hosts far under capacity and shrank the
+            # big-context pool. The empty_length tally above keeps the signal for a future soft
+            # deprio; the per-request dead-add below still stops it winning this request's re-race.
             dead.add(host)
         else:  # 'length' with real streamed text
             await broadcast_activity(host, full, "trying",
@@ -26753,6 +26741,467 @@ class _UnboundedGate:
         return False
 
 
+# ===========================================================================
+# MCP server surface (/mcp)
+#
+# dyva is already an MCP *client* (the chat model reaches out to remote MCP
+# servers — see _mcp_connect/_mcp_call). This is the other direction: a
+# Streamable-HTTP MCP *server* so agent harnesses (Hermes, Claude Code, …) can
+# call dyva's media/web/chat capabilities as tools.
+#
+# Each tool is a thin LOOPBACK to the very endpoint the dashboard already uses
+# (via request.app["session"]), so the MCP surface does exactly what the
+# frontend does and nothing more. Deliberately NOT exposed: host/pool admin,
+# the subagent chat-job runner, and the document corpus.
+#
+# _check_local gates the endpoint, so under -l the MCP surface answers local
+# clients only — matching the inference endpoints the tools wrap (otherwise a
+# remote MCP client would bypass -l, since the loopback call looks local).
+# ===========================================================================
+
+MCP_PROTOCOL_VERSION = "2025-06-18"
+MCP_VIDEO_POLL_SECS = 4.0
+MCP_VIDEO_MAX_SECS = 600.0
+
+
+class _McpToolError(Exception):
+    """An expected tool failure (bad args, upstream error) — reported to the client as an
+    isError tool result, not a JSON-RPC protocol error."""
+
+
+class _SelfResp:
+    """The result of a loopback call: status, content-type, raw body (bytes)."""
+    __slots__ = ("status", "content_type", "body")
+
+    def __init__(self, status, content_type, body):
+        self.status = status
+        self.content_type = content_type
+        self.body = body
+
+    def json(self):
+        b = self.body
+        return json.loads(b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else b)
+
+
+def _mcp_self_base(request):
+    """http://<the socket dyva is actually listening on><base-path> — reaches dyva's own
+    routes regardless of the external Host header or a secret base path."""
+    sock = request.transport.get_extra_info("sockname")
+    ip, port = sock[0], sock[1]
+    host = f"[{ip}]" if ":" in str(ip) else ip
+    p = request.path
+    prefix = p[:-len("/mcp")] if p.endswith("/mcp") else ""
+    return f"http://{host}:{port}{prefix}"
+
+
+def _mcp_public_base(request):
+    """The origin an external client should use for links back to dyva (e.g. a video URL),
+    derived from the incoming request so it survives a reverse-proxy path prefix."""
+    p = request.path
+    prefix = p[:-len("/mcp")] if p.endswith("/mcp") else ""
+    return str(request.url.origin()) + prefix
+
+
+async def _mcp_self(request, method, path, *, json_body=None, data=None):
+    sess = request.app["session"]
+    url = _mcp_self_base(request) + path
+    async with sess.request(method, url, json=json_body, data=data) as r:
+        body = await r.read()
+        return _SelfResp(r.status, (r.headers.get("Content-Type") or ""), body)
+
+
+def _mcp_text(s):
+    return {"type": "text", "text": str(s)}
+
+
+def _mcp_strip_b64(s):
+    if isinstance(s, str) and s.startswith("data:") and ";base64," in s:
+        return s.split(";base64,", 1)[1]
+    return s
+
+
+def _mcp_upstream_error(resp, what):
+    msg = None
+    try:
+        j = resp.json()
+        if isinstance(j, dict):
+            msg = j.get("error") or j.get("message")
+    except Exception:
+        pass
+    if not msg and resp.body:
+        try:
+            msg = resp.body[:200].decode("utf-8", "replace")
+        except Exception:
+            msg = None
+    raise _McpToolError(f"{what} failed (HTTP {resp.status}): {msg or 'no detail'}")
+
+
+# ---- tool implementations (each returns a list of MCP content blocks) ------
+
+async def _mcp_t_chat(request, args):
+    prompt = str(args.get("prompt") or "").strip()
+    model = str(args.get("model") or "").strip()
+    if not prompt:
+        raise _McpToolError("'prompt' is required")
+    if not model:
+        raise _McpToolError("'model' is required (a dyva routing pattern, e.g. 'qwen3' or 'gemma3,qwen')")
+    messages = []
+    sysmsg = str(args.get("system") or "").strip()
+    if sysmsg:
+        messages.append({"role": "system", "content": sysmsg})
+    messages.append({"role": "user", "content": prompt})
+    r = await _mcp_self(request, "POST", "/v1/chat/completions",
+                        json_body={"model": model, "stream": False, "messages": messages})
+    if r.status != 200:
+        _mcp_upstream_error(r, "chat")
+    data = r.json()
+    try:
+        text = data["choices"][0]["message"]["content"]
+    except Exception:
+        text = json.dumps(data)[:4000]
+    return [_mcp_text(text)]
+
+
+async def _mcp_t_generate_image(request, args):
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        raise _McpToolError("'prompt' is required")
+    body = {"prompt": prompt}
+    for k in ("negative_prompt", "model"):
+        if args.get(k) is not None:
+            body[k] = args[k]
+    sampler = args.get("sampler_name") or args.get("sampler")
+    if sampler is not None:
+        body["sampler_name"] = sampler
+    for k in ("steps", "width", "height", "cfg_scale", "seed", "batch_size"):
+        if args.get(k) is not None:
+            body[k] = args[k]
+    r = await _mcp_self(request, "POST", "/sdapi/v1/txt2img", json_body=body)
+    if r.status != 200:
+        _mcp_upstream_error(r, "image generation")
+    data = r.json()
+    imgs = data.get("images") or []
+    if not imgs:
+        raise _McpToolError("no image returned")
+    content = [{"type": "image", "data": _mcp_strip_b64(b), "mimeType": "image/png"} for b in imgs]
+    host = data.get("_dyva_host") or data.get("host")
+    mdl = data.get("_dyva_model") or data.get("model")
+    if host or mdl:
+        content.append(_mcp_text(f"[{mdl or 'image'} @ {host or '?'}]"))
+    return content
+
+
+async def _mcp_t_generate_video(request, args):
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        raise _McpToolError("'prompt' is required")
+    body = {"prompt": prompt}
+    for k in ("model", "duration", "resolution", "size", "seed"):
+        if args.get(k) is not None:
+            body[k] = args[k]
+    r = await _mcp_self(request, "POST", "/v1/videos", json_body=body)
+    if r.status != 200:
+        _mcp_upstream_error(r, "video submission")
+    jid = (r.json() or {}).get("id")
+    if not jid:
+        raise _McpToolError("video job had no id")
+    deadline = time.monotonic() + MCP_VIDEO_MAX_SECS
+    while True:
+        pr = await _mcp_self(request, "GET", f"/v1/videos/{jid}")
+        if pr.status != 200:
+            _mcp_upstream_error(pr, "video polling")
+        st = pr.json()
+        status = st.get("status")
+        if status == "completed":
+            url = f"{_mcp_public_base(request)}/v1/videos/{jid}/content"
+            return [_mcp_text(
+                f"Video ready: {url}\n"
+                f"(job {jid}, model {st.get('model') or body.get('model') or '?'} @ {st.get('host') or '?'})")]
+        if status == "failed":
+            raise _McpToolError(f"video job {jid} failed: {st.get('error') or 'unknown error'}")
+        if time.monotonic() > deadline:
+            raise _McpToolError(
+                f"video job {jid} still '{status}' after {int(MCP_VIDEO_MAX_SECS)}s; "
+                f"poll {_mcp_public_base(request)}/v1/videos/{jid}")
+        await asyncio.sleep(MCP_VIDEO_POLL_SECS)
+
+
+async def _mcp_t_text_to_speech(request, args):
+    text = str(args.get("input") or args.get("text") or "").strip()
+    if not text:
+        raise _McpToolError("'input' is required")
+    body = {"input": text}
+    for k in ("voice", "model", "response_format", "speed"):
+        if args.get(k) is not None:
+            body[k] = args[k]
+    r = await _mcp_self(request, "POST", "/v1/audio/speech", json_body=body)
+    if r.status != 200:
+        _mcp_upstream_error(r, "speech")
+    mime = (r.content_type.split(";")[0].strip() or "audio/mpeg")
+    return [{"type": "audio", "data": base64.b64encode(r.body).decode(), "mimeType": mime}]
+
+
+async def _mcp_t_transcribe(request, args):
+    audio_b64 = args.get("audio")
+    if not audio_b64:
+        raise _McpToolError("'audio' (base64-encoded audio bytes) is required")
+    try:
+        raw = base64.b64decode(audio_b64, validate=True)
+    except Exception:
+        raise _McpToolError("'audio' is not valid base64")
+    fname = str(args.get("filename") or ("audio." + str(args.get("format") or "wav")))
+    form = aiohttp.FormData()
+    form.add_field("file", raw, filename=fname, content_type="application/octet-stream")
+    for k in ("model", "language"):
+        if args.get(k) is not None:
+            form.add_field(k, str(args[k]))
+    form.add_field("response_format", str(args.get("response_format") or "json"))
+    r = await _mcp_self(request, "POST", "/v1/audio/transcriptions", data=form)
+    if r.status != 200:
+        _mcp_upstream_error(r, "transcription")
+    data = r.json()
+    text = data.get("text") if isinstance(data, dict) else None
+    if text is None:
+        text = r.body.decode("utf-8", "replace")
+    return [_mcp_text(text)]
+
+
+async def _mcp_t_web_search(request, args):
+    q = str(args.get("query") or args.get("q") or "").strip()
+    if not q:
+        raise _McpToolError("'query' is required")
+    r = await _mcp_self(request, "POST", "/v1/web/search", json_body={"q": q})
+    if r.status != 200:
+        _mcp_upstream_error(r, "web search")
+    results = (r.json() or {}).get("results") or []
+    if not results:
+        return [_mcp_text(f"No results for: {q}")]
+    lines = [f"Results for: {q}", ""]
+    for i, it in enumerate(results, 1):
+        lines.append(f"{i}. {it.get('title') or '(untitled)'}\n"
+                     f"   {it.get('url') or ''}\n"
+                     f"   {it.get('snippet') or ''}")
+    return [_mcp_text("\n".join(lines))]
+
+
+async def _mcp_t_web_fetch(request, args):
+    url = str(args.get("url") or "").strip()
+    if not url:
+        raise _McpToolError("'url' is required")
+    body = {"url": url}
+    if args.get("method") is not None:
+        body["method"] = args["method"]
+    r = await _mcp_self(request, "POST", "/v1/web/fetch", json_body=body)
+    if r.status != 200:
+        _mcp_upstream_error(r, "web fetch")
+    data = r.json()
+    if data.get("kind") == "image":
+        return [_mcp_text(f"[image fetched: {data.get('file')} — available to generate_image edits]")]
+    return [_mcp_text(data.get("text") or "")]
+
+
+_MCP_TOOL_DISPATCH = {
+    "chat": _mcp_t_chat,
+    "generate_image": _mcp_t_generate_image,
+    "generate_video": _mcp_t_generate_video,
+    "text_to_speech": _mcp_t_text_to_speech,
+    "transcribe": _mcp_t_transcribe,
+    "web_search": _mcp_t_web_search,
+    "web_fetch": _mcp_t_web_fetch,
+}
+
+_MCP_TOOLS = [
+    {
+        "name": "chat",
+        "description": "Run a prompt on dyva's pool of open inference hosts and return the reply. "
+                       "'model' is a dyva routing pattern (partials/globs/fallbacks, e.g. 'qwen3', "
+                       "'gemma3,qwen', 'abliterated').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "description": "dyva routing pattern, e.g. 'qwen3'"},
+                "prompt": {"type": "string", "description": "the user message"},
+                "system": {"type": "string", "description": "optional system prompt"},
+            },
+            "required": ["model", "prompt"],
+        },
+    },
+    {
+        "name": "generate_image",
+        "description": "Generate an image from a text prompt (txt2img). Returns the image inline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "negative_prompt": {"type": "string"},
+                "model": {"type": "string", "description": "optional SD model pattern"},
+                "steps": {"type": "integer"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "cfg_scale": {"type": "number"},
+                "sampler": {"type": "string"},
+                "seed": {"type": "integer"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "generate_video",
+        "description": "Generate a video from a text prompt. Blocks until the clip is rendered "
+                       "(can take minutes), then returns a URL to the video.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "model": {"type": "string", "description": "optional video model pattern"},
+                "duration": {"type": "number", "description": "seconds"},
+                "resolution": {"type": "string"},
+                "size": {"type": "string"},
+                "seed": {"type": "integer"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "text_to_speech",
+        "description": "Synthesize speech from text. Returns the audio inline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": {"type": "string", "description": "the text to speak"},
+                "voice": {"type": "string"},
+                "model": {"type": "string", "description": "optional TTS model pattern"},
+            },
+            "required": ["input"],
+        },
+    },
+    {
+        "name": "transcribe",
+        "description": "Transcribe speech to text. Pass the audio as base64 in 'audio' (any common "
+                       "format — dyva transcodes via ffmpeg).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "audio": {"type": "string", "description": "base64-encoded audio bytes"},
+                "format": {"type": "string", "description": "container hint, e.g. 'webm', 'mp3', 'wav'"},
+                "language": {"type": "string", "description": "optional ISO language hint"},
+                "model": {"type": "string", "description": "optional ASR model pattern"},
+            },
+            "required": ["audio"],
+        },
+    },
+    {
+        "name": "web_search",
+        "description": "Search the web and return a list of results (title, URL, snippet).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "web_fetch",
+        "description": "Fetch a web page and return its readable text (headless-rendered).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "description": "optional: 'curl' to skip the headless render"},
+            },
+            "required": ["url"],
+        },
+    },
+]
+
+
+def _mcp_server_tools():
+    """The MCP tool catalogue dyva serves (image/video/speech/web/chat) — distinct from the MCP
+    *client* tool defs in _mcp_tool_defs(), which are the remote servers the chat model connects to."""
+    return _MCP_TOOLS
+
+
+def _mcp_rpc_ok(mid, result):
+    return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+def _mcp_rpc_err(mid, code, message):
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+
+
+async def _mcp_dispatch_rpc(request, msg):
+    """Route one JSON-RPC message. Returns a response dict, or None for a notification."""
+    if not isinstance(msg, dict):
+        return _mcp_rpc_err(None, -32600, "invalid request")
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        pv = (msg.get("params") or {}).get("protocolVersion") or MCP_PROTOCOL_VERSION
+        return _mcp_rpc_ok(mid, {
+            "protocolVersion": pv,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "dyva", "version": VERSION},
+            "instructions": "dyva — image/video/speech/web/chat over a racing pool of open "
+                            "inference hosts. One tool per capability.",
+        })
+    if isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    if method == "ping":
+        return _mcp_rpc_ok(mid, {})
+    if method == "tools/list":
+        return _mcp_rpc_ok(mid, {"tools": _mcp_server_tools()})
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        fn = _MCP_TOOL_DISPATCH.get(name)
+        if fn is None:
+            return _mcp_rpc_ok(mid, {"content": [_mcp_text(f"unknown tool: {name}")], "isError": True})
+        try:
+            content = await fn(request, params.get("arguments") or {})
+        except _McpToolError as e:
+            return _mcp_rpc_ok(mid, {"content": [_mcp_text(str(e))], "isError": True})
+        except Exception as e:
+            return _mcp_rpc_ok(mid, {"content": [_mcp_text(f"error: {e}")], "isError": True})
+        return _mcp_rpc_ok(mid, {"content": content, "isError": False})
+    if mid is None:
+        return None   # an unknown notification — nothing to answer
+    return _mcp_rpc_err(mid, -32601, f"method not found: {method}")
+
+
+async def handle_mcp(request):
+    """Streamable-HTTP MCP endpoint. Accepts a JSON-RPC message (or batch) by POST and answers with
+    application/json; notifications get a bare 202."""
+    resp = await _check_local(request)
+    if resp:
+        return resp
+    try:
+        msg = await request.json()
+    except Exception:
+        return web.json_response(_mcp_rpc_err(None, -32700, "parse error"), status=400)
+    if isinstance(msg, list):
+        out = []
+        for m in msg:
+            r = await _mcp_dispatch_rpc(request, m)
+            if r is not None:
+                out.append(r)
+        if not out:
+            return web.Response(status=202)
+        return web.json_response(out)
+    r = await _mcp_dispatch_rpc(request, msg)
+    if r is None:
+        return web.Response(status=202)
+    return web.json_response(r)
+
+
+async def handle_mcp_get(request):
+    """dyva offers no server-initiated SSE stream; clients POST JSON-RPC instead."""
+    resp = await _check_local(request)
+    if resp:
+        return resp
+    return web.json_response(
+        _mcp_rpc_err(None, -32000, "GET not supported; POST JSON-RPC to this endpoint"),
+        status=405, headers={"Allow": "POST"})
+
+
 def make_app():
     app = web.Application(client_max_size=128 * 1024 * 1024,
                           middlewares=[_hide_dyva_mw])
@@ -26931,6 +27380,10 @@ def make_app():
     # sendBeacon POST body aren't subject to swagger request validation.
     app.router.add_post("/v1/web/fetch", handle_web_fetch)
     app.router.add_post("/v1/web/search", handle_web_search)
+    # MCP server surface: image/video/speech/web/chat as tools for agent harnesses.
+    # Plain router (raw JSON-RPC body, incl. batches). _check_local-gated like inference.
+    app.router.add_post("/mcp", handle_mcp)
+    app.router.add_get("/mcp", handle_mcp_get)
     app.router.add_get("/api/chats", handle_chats_get)
     app.router.add_get("/api/chats/{cid}", handle_chat_get)
     app.router.add_post("/api/chats/{cid}", handle_chat_post)
@@ -27101,7 +27554,7 @@ def main():
     parser.add_argument("--base",           type=str, default=None, help="secret URL path to serve dyva under, e.g. /some-path -> /some-path/v1/models (overrides the base_path setting; default: served at root)")
     parser.add_argument("-t", "--timeout",  type=int, default=30, help="request timeout in seconds (default: 30)")
     parser.add_argument("-c", "--config",   type=str, default="", metavar="DIR", help="data/cache directory (default: ~/.cache/free-ollama). Override it to run more than one dyva on a box.")
-    parser.add_argument("-r", "--refresh", nargs="?", const=True, default=False, metavar="SOURCE", help="refresh cache (and cleanse fake/junk hosts), optionally limited to one source name (e.g. graflex, forrany, spider, happyshua)")
+    parser.add_argument("-r", "--refresh", nargs="?", const=True, default=False, metavar="SOURCE", help="refresh cache (and cleanse fake/junk hosts), optionally limited to one source name (e.g. graflex, forrany, happyshua)")
     parser.add_argument("--refresh-only", nargs="?", const=True, default=False, metavar="SOURCE", help="like --refresh but do NOT cleanse — keep everything, including the fake/imposter/phantom hosts")
     parser.add_argument("--refresh-reference", nargs="*", default=None, metavar="SOURCE", help="refresh the externally-sourced reference JSONs from upstream in one go (prices from OpenRouter, release dates from Artificial Analysis) and rewrite them for you to review/commit; nothing routes or bills on them. Name sources to limit it, e.g. --refresh-reference prices dates; bare = all.")
     parser.add_argument("--cleanse", nargs="*", metavar="TYPE", help="expunge fake MODEL entries from the pool (hosts are never removed; removals logged to free-ollama.cleansed.json): '--cleanse' dry-run report of all; '--cleanse fake|cloud|junk|all [apply]' to act on one type")

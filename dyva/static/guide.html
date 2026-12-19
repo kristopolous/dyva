@@ -78,6 +78,29 @@ curl http://THIS-HOST:PORT/api/chat -d '{"model":"gemma3","messages":[{"role":"u
 curl http://THIS-HOST:PORT/v1/chat/completions -d '{"model":"qwen3","messages":[...]}'</code></pre>
 <p>Model names are <b>routing patterns</b>: partials and globs work (<code>qwen*27b</code>, <code>abliterated</code>), as do comma fallbacks (<code>gemma3,qwen</code>), size filters by disk heft (<code>&gt;10gb</code>, <code>qwen &lt;=4gb</code>) and release-date filters (<code>qwen&gt;2026-02</code>, even <code>qwen&gt;2026-02&gt;5gb</code>). One name covers every matching variant on every host. There's more — host-reputation facets (<code>;tps&gt;40</code>, <code>;state=good</code>) and a capability override (<code>;caps=text;qwen3</code> to attach an image yet route to a non-vision model); see the <a href="guide/syntax">full query-syntax reference</a>. Media (image / edit / video / TTS) rides the OpenAI-ish endpoints under <code>/v1/…</code> and <code>/sdapi/…</code> — see the <a href="docs/" target="_blank">Swagger docs</a>.</p>
 
+<h3>MCP tools (Hermes, Claude&nbsp;Code, …)</h3>
+<p>dyva also speaks the <b>Model Context Protocol</b>, so an agent harness can call its media and web capabilities as tools. It's a Streamable-HTTP MCP server at <code>/mcp</code> — point any MCP client at that URL:</p>
+<pre><code>{
+  "mcpServers": {
+    "dyva": {
+      "type": "http",
+      "url": "http://THIS-HOST:PORT/mcp"
+    }
+  }
+}</code></pre>
+<p>Seven tools, each a thin wrapper over the same endpoint the dashboard uses:</p>
+<table>
+<tr><th>tool</th><th>does</th></tr>
+<tr><td><code>chat</code></td><td>run a prompt on the pool — <code>model</code> is a routing pattern</td></tr>
+<tr><td><code>generate_image</code></td><td>text → image, returned inline</td></tr>
+<tr><td><code>generate_video</code></td><td>text → video; blocks until rendered, returns a link</td></tr>
+<tr><td><code>text_to_speech</code></td><td>text → spoken audio, returned inline</td></tr>
+<tr><td><code>transcribe</code></td><td>base64 audio → text</td></tr>
+<tr><td><code>web_search</code></td><td>search the web</td></tr>
+<tr><td><code>web_fetch</code></td><td>fetch &amp; read a page</td></tr>
+</table>
+<div class="note">The MCP surface is exactly as exposed as the dashboard: run dyva with <code>-l</code> and it answers local clients only. Pool internals — host lists, worker controls, settings, the job runner, the document corpus — are never exposed as tools.</div>
+
 <h3>Adding a source (settings)</h3>
 <p>dyva's host list comes from one or more <b>sources</b>: the public discovery cache, or a private federation you point it at. Manage them in the dashboard <b>Settings</b> tab (paste a source URL), or from the CLI:</p>
 <pre><code>./dyva.py --source list

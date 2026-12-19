@@ -1,10 +1,15 @@
 """Recording the two size signals — pytest (`uv run pytest tests/test_ctx_size_record.py`).
 
   - account_tokens records max_ok on success (incl. the OpenAI prompt_est fallback);
-  - a 0-char length drop lowers ctx_limit toward the failed size (mark_overflow), and
-    only ever LOWERS it;
-  - a later success at that size clears the overflow-derived ceiling (existing
-    clear_ctx_limit covers it).
+  - a host-reported context ceiling is recorded via mark_ctx_limit;
+  - a later success at that size clears the recorded ceiling (existing clear_ctx_limit
+    covers it).
+
+A 0-char done_reason='length' drop used to ALSO lower ctx_limit (mark_overflow), but that
+inferred ceiling pinned hosts below their own proven max_ok and deadlocked against the fit
+filter (the host was then excluded from the races whose success would have cleared it), so
+it was removed — the drop now only tallies empty_length and fails the host over for that
+one request.
 
 In-memory host_status; account_tokens' tps/broadcast tail is stubbed to no-ops.
 """
@@ -61,19 +66,19 @@ def test_openai_dialect_uses_prompt_est(monkeypatch):
     assert dyva._load_max_ok()[(H, M)] == 70000
 
 
-def test_overflow_lowers_ctx_limit(monkeypatch):
-    conn = _db()
-    monkeypatch.setattr(dyva, "_status_db", conn, raising=False)
-    dyva.mark_overflow(H, M, 100000)
-    assert _ctx_limit(conn)[0] == 100000
-
-
-def test_overflow_never_raises_a_lower_ceiling(monkeypatch):
+def test_reported_ceiling_is_recorded(monkeypatch):
+    # A host that REPORTED its window in a 400 (mark_ctx_limit) is a trustworthy signal,
+    # unlike the removed 0-char-length inference — record it.
     conn = _db()
     monkeypatch.setattr(dyva, "_status_db", conn, raising=False)
     dyva.mark_ctx_limit(H, M, 32768)
-    dyva.mark_overflow(H, M, 100000)
     assert _ctx_limit(conn)[0] == 32768
+
+
+def test_no_inferred_overflow_writer(monkeypatch):
+    # The 0-char-length cutoff must no longer be able to persist a ctx_limit at all: the
+    # inferred-ceiling writer was removed so it can't pin a host below its proven max_ok.
+    assert not hasattr(dyva, "mark_overflow")
 
 
 def test_truncated_success_does_not_record_max_ok(monkeypatch):
@@ -86,10 +91,10 @@ def test_truncated_success_does_not_record_max_ok(monkeypatch):
     assert (H, M) not in dyva._load_max_ok()
 
 
-def test_success_clears_overflow_ceiling(monkeypatch):
+def test_success_clears_recorded_ceiling(monkeypatch):
     conn = _db()
     monkeypatch.setattr(dyva, "_status_db", conn, raising=False)
-    dyva.mark_overflow(H, M, 100000)
+    dyva.mark_ctx_limit(H, M, 100000)
     _quiet_tail(monkeypatch, usage=(100000, 10), openai=False, workers={WID: {}})
     asyncio.run(dyva.account_tokens(WID, H, M, {}, None))
     assert _ctx_limit(conn)[0] is None
