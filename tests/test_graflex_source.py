@@ -40,7 +40,7 @@ def test_graflex_is_parsed_last_so_it_only_backfills():
     # array, so refresh_cache's fill-if-not-claimed lets them win any shared host.
     names = [s["name"] for s in dyva.BUILTIN_SOURCES]
     assert names.index("graflex") == len(names) - 1
-    for feed in ("forrany", "spider", "happyshua"):
+    for feed in ("forrany", "happyshua"):
         assert names.index(feed) < names.index("graflex")
 
 

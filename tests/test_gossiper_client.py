@@ -63,7 +63,7 @@ def test_channel_is_sha1_of_normalized_url():
 
 def test_source_urls_includes_builtins(db):
     urls = dyva._source_urls()
-    assert "spider" in urls and urls["spider"].startswith("http")
+    assert "happyshua" in urls and urls["happyshua"].startswith("http")
 
 
 # ----------------------------------------------------------------- outgoing extraction
@@ -163,7 +163,7 @@ def test_cursor_roundtrip(db):
 # ----------------------------------------------------------------------- find_servers
 
 def _pool(monkeypatch, *hosts):
-    recs = [{"server": h, "source": "spider", "service": "ollama", "models": [m]}
+    recs = [{"server": h, "source": "happyshua", "service": "ollama", "models": [m]}
             for h, m in hosts]
     monkeypatch.setattr(dyva, "load_servers", lambda: recs)
     monkeypatch.setattr(dyva, "_last_cache", {})
@@ -213,10 +213,10 @@ def test_sync_roundtrip_sends_delta_applies_peer_and_advances_cursor(db, monkeyp
     monkeypatch.setattr(dyva, "GOSSIPER_ENABLED", True)
     monkeypatch.setattr(dyva, "GOSSIPER_URL", "https://example/dyva/gossiper/")
     _measure_pass("http://mine:11434", "qwen3.8:27b")
-    recs = [{"server": "http://mine:11434", "source": "spider", "models": ["qwen3.8:27b"]}]
+    recs = [{"server": "http://mine:11434", "source": "happyshua", "models": ["qwen3.8:27b"]}]
     monkeypatch.setattr(dyva, "load_servers", lambda: recs)
 
-    chan = dyva._gossiper_channel(dyva._source_urls()["spider"])
+    chan = dyva._gossiper_channel(dyva._source_urls()["happyshua"])
     sent = {}
 
     class FakeResp:
@@ -235,7 +235,7 @@ def test_sync_roundtrip_sends_delta_applies_peer_and_advances_cursor(db, monkeyp
     monkeypatch.setattr(dyva.requests, "post", fake_post)
     dyva.gossiper_sync()
 
-    # ONE batched POST: body.batch keyed by channel, carrying our pass for the spider channel
+    # ONE batched POST: body.batch keyed by channel, carrying our pass for the happyshua channel
     assert set(sent["body"]["batch"].keys()) == {chan}
     assert any(r["smoke"] == "pass" and r["host"] == "http://mine:11434"
                for r in sent["body"]["batch"][chan]["rows"])
@@ -247,7 +247,7 @@ def test_sync_roundtrip_sends_delta_applies_peer_and_advances_cursor(db, monkeyp
 def test_sync_batches_all_sources_into_ONE_post(db, monkeypatch):
     monkeypatch.setattr(dyva, "GOSSIPER_ENABLED", True)
     monkeypatch.setattr(dyva, "GOSSIPER_URL", "https://example/dyva/gossiper/")
-    recs = [{"server": "http://h1:11434", "source": "spider", "models": ["m"]},
+    recs = [{"server": "http://h1:11434", "source": "happyshua", "models": ["m"]},
             {"server": "http://h2:11434", "source": "forrany", "models": ["m"]}]
     monkeypatch.setattr(dyva, "load_servers", lambda: recs)
     calls = []
@@ -266,14 +266,14 @@ def test_sync_batches_all_sources_into_ONE_post(db, monkeypatch):
     dyva.gossiper_sync()
     assert len(calls) == 1          # ONE round trip for ALL sources (the whole point)
     assert set(calls[0]["batch"].keys()) == {
-        dyva._gossiper_channel(dyva._source_urls()["spider"]),
+        dyva._gossiper_channel(dyva._source_urls()["happyshua"]),
         dyva._gossiper_channel(dyva._source_urls()["forrany"])}
 
 
 def test_sync_leaves_cursor_on_transport_failure(db, monkeypatch):
     monkeypatch.setattr(dyva, "GOSSIPER_ENABLED", True)
     monkeypatch.setattr(dyva, "GOSSIPER_URL", "https://example/dyva/gossiper/")
-    recs = [{"server": "http://mine:11434", "source": "spider", "models": ["m"]}]
+    recs = [{"server": "http://mine:11434", "source": "happyshua", "models": ["m"]}]
     monkeypatch.setattr(dyva, "load_servers", lambda: recs)
 
     def boom(*a, **k):
@@ -281,7 +281,7 @@ def test_sync_leaves_cursor_on_transport_failure(db, monkeypatch):
 
     monkeypatch.setattr(dyva.requests, "post", boom)
     dyva.gossiper_sync()   # must not raise
-    chan = dyva._gossiper_channel(dyva._source_urls()["spider"])
+    chan = dyva._gossiper_channel(dyva._source_urls()["happyshua"])
     assert dyva._gossiper_cursor(chan) == (None, 0)   # untouched; retried next refresh
 
 

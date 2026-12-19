@@ -67,9 +67,9 @@ def test_set_sources_enabled_round_trips_into_toggles(tmp_path):
     saved = dyva.SETTINGS_FILE
     try:
         _with_settings(tmp_path, {})
-        dyva.set_sources_enabled(["spider"], False)
-        assert "spider" in dyva.disabled_sources()
-        assert {t["slug"]: t["enabled"] for t in dyva._source_toggles()}["spider"] is False
+        dyva.set_sources_enabled(["happyshua"], False)
+        assert "happyshua" in dyva.disabled_sources()
+        assert {t["slug"]: t["enabled"] for t in dyva._source_toggles()}["happyshua"] is False
         dyva.set_sources_enabled(["all"], True)
         assert dyva.disabled_sources() == set()
         assert all(t["enabled"] for t in dyva._source_toggles())
