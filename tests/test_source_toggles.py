@@ -45,7 +45,7 @@ def test_disabled_source_shows_as_off(tmp_path):
         _with_settings(tmp_path, {"disabled_sources": ["forrany"]})
         by = {t["slug"]: t for t in dyva._source_toggles()}
         assert by["forrany"]["enabled"] is False
-        assert by["spider"]["enabled"] is True
+        assert by["happyshua"]["enabled"] is True
     finally:
         dyva.SETTINGS_FILE = saved
 
