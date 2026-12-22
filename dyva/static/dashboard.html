@@ -194,13 +194,16 @@
     --a-500:#ced4f4;
     --a-400:#4b508c;
     --a-300:#3a3ba2;
-    /* foreground inverted: dark text on light */
+    /* foreground inverted: dark text on light. The dim/faint steps (500/600) were
+       too pale on the light surfaces (dim 3.2:1, faint 2.2:1 — under AA); darkened so
+       dim clears AA-normal (~5:1) and faint clears AA-large (~3.7:1), the ramp still
+       monotonic and the steps still visibly distinct. */
     --f-100:#1b1d21;
     --f-200:#34383f;
-    --f-300:#555b64;
-    --f-400:#6a7079;
-    --f-500:#878d96;
-    --f-600:#a6acb4;
+    --f-300:#474d56;
+    --f-400:#51565e;
+    --f-500:#666b73;
+    --f-600:#7c828a;
     /* status nudged darker for contrast on white */
     --s-ok:#2e8b4f;
     --s-err:#c62f2f;

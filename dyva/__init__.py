@@ -15310,6 +15310,10 @@ async def handle_systemone(request):
         # truncation to assert). Only the winner reaches here. See _decision_acct for
         # why it never silently no-ops.
         await account_tokens(wid, host, full, _decision_acct(data, _intoks), None)
+        # Stamp the RESOLVED model onto the worker record, like the chat/media attempts do
+        # (the race only stamps the host) — otherwise the /workers card and the activity
+        # mini-view show a bare "decision" with no model, since rmodel stays null.
+        mark_worker_found(wid, host, full)
         await broadcast_activity(host, model, "connected",
             f"success: {host}@{model}", duration=time.time() - t0, wid=wid, rmodel=full)
         return accepted(data, extra=full)
