@@ -7455,6 +7455,19 @@ def _is_no_tools(text):
     return "does not support tools" in (text or "").lower()
 
 
+def _is_no_chat(text):
+    """True for a decision/embedding model's "<model> does not support chat" 400 —
+    what GLiDE et al. return when a `.jev`/`.clef`/… decision model is probed on the
+    CHAT path (it only speaks the /v1/systemone embedding protocol). A protocol
+    mismatch every host serving that file rejects identically, NOT a bad host — so the
+    race SKIPs it with no reputation penalty (same family as "does not support tools"),
+    otherwise an invalid chat probe deranks and EXCLUDES legitimate decision candidates
+    from the pool. Unlike no-tools there's no caps mark to make: "chat vs decision" is a
+    handler/endpoint split, not a cap ('completion' is implied everywhere incl. the
+    decision path), so stripping a cap would also evict the model from its own routing."""
+    return "does not support chat" in (text or "").lower()
+
+
 def record_verdict(host, key, outcome, sticky_key=None):
     """The one place a race turns a verdict into reputation.
 
@@ -9720,6 +9733,17 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
             if _is_stale_model_format(body):
                 await broadcast_activity(host, model, "trial",
                     f"stale model: {host}@{model} - {full} needs re-pull (old format)",
+                    duration=dur, wid=wid)
+                return skip(detail)
+            # A decision/embedding model (jev/clef/… — GLiDE et al.) reached on the CHAT
+            # path 400s "does not support chat": it only speaks the /v1/systemone protocol.
+            # A protocol mismatch, not a bad host — SKIP with no penalty so we don't derank
+            # and EXCLUDE a legitimate decision candidate for refusing a request it was never
+            # meant to answer. (The upstream wrong — a decision model sent to chat — is the
+            # caller's; this just keeps the invalid probe from poisoning the pool.)
+            if _is_no_chat(body):
+                await broadcast_activity(host, model, "trial",
+                    f"no chat: {host}@{model} - {full} is decision-only (does not support chat)",
                     duration=dur, wid=wid)
                 return skip(detail)
             await broadcast_activity(host, model, "failed",
