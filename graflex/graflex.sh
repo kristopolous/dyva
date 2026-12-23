@@ -338,7 +338,7 @@ ENDL
   censys-llamacpp)
     SERVICE=llama.cpp
     SITE=censys
-    COUNTRIES="United States,China,France,Germany,Hong Kong"
+    #COUNTRIES="United States,China,France,Germany,Hong Kong"
     PORTS="8000,8082,8001,11434,8090,8081"
     ;;
 
