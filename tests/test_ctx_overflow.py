@@ -37,14 +37,23 @@ _OLLAMA_NIMBLE = '{"error":"Context size has been exceeded."}'
 _CONFIGURED = '{"error":{"message":"Prompt has 300954 tokens, but the configured context size is 262144 tokens"}}'
 # llama.cpp when n_keep > n_ctx — carries NO window number to parse, but is still an overflow.
 _NKEEP = "The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input"
+# ollama/llama.cpp "prompt is longer than the context length" reject — arrives as a plain
+# 400 body, names no window number (the operator-facing advice is truncated at the host).
+_PROMPT_TOO_LONG = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a larger context window"
 # The "Engine protocol predict" wrapper LM Studio puts around a 400 body — arrives as an
 # `error` string during the race (attempt pre-win), not as an HTTP error status.
 _ENGINE = 'Engine protocol predict request returned 400: {"error":{"code":400,"message":"request (264953 tokens) exceeds the available context size (148992 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":264953,"n_ctx":148992}}'
 
 
 def test_is_ctx_overflow_recognises_every_dialect():
-    for s in (_LOCALAI, _LMSTUDIO, _VLLM, _OLLAMA_NIMBLE, _CONFIGURED, _NKEEP, _ENGINE):
+    for s in (_LOCALAI, _LMSTUDIO, _VLLM, _OLLAMA_NIMBLE, _CONFIGURED, _NKEEP, _ENGINE,
+              _PROMPT_TOO_LONG):
         assert dyva._is_ctx_overflow(s), s
+
+
+def test_parse_ctx_limit_none_for_prompt_too_long():
+    # The "prompt is longer than the context length" dialect names no window — overflow, no ceiling.
+    assert dyva._parse_ctx_limit(_PROMPT_TOO_LONG) is None
 
 
 def test_parse_ctx_limit_reads_engine_wrapped_ceiling():

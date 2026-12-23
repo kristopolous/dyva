@@ -4260,6 +4260,10 @@ _CTX_OVERFLOW_PHRASES = (
     # window number (nothing for _parse_ctx_limit), but it is still a prompt-too-big reject,
     # not a bad host — recognise it so it skips instead of dinging reputation.
     "tokens to keep from the initial prompt",
+    # ollama/llama.cpp operator-facing 400: "the prompt is longer than the context length
+    # currently available to the model; shorten the prompt, adjust the context length...".
+    # Names no window number — same shape as n_keep: a skip, no ceiling to record.
+    "prompt is longer than the context length",
 )
 
 
