@@ -35,11 +35,59 @@ _LMSTUDIO = '{"error":{"type":"exceed_context_size_error","n_ctx":8192}}'
 _VLLM = "This model's maximum context length is 32768 tokens. However, you requested 40000 tokens."
 _OLLAMA_NIMBLE = '{"error":"Context size has been exceeded."}'
 _CONFIGURED = '{"error":{"message":"Prompt has 300954 tokens, but the configured context size is 262144 tokens"}}'
+# llama.cpp when n_keep > n_ctx — carries NO window number to parse, but is still an overflow.
+_NKEEP = "The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input"
+# The "Engine protocol predict" wrapper LM Studio puts around a 400 body — arrives as an
+# `error` string during the race (attempt pre-win), not as an HTTP error status.
+_ENGINE = 'Engine protocol predict request returned 400: {"error":{"code":400,"message":"request (264953 tokens) exceeds the available context size (148992 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":264953,"n_ctx":148992}}'
 
 
 def test_is_ctx_overflow_recognises_every_dialect():
-    for s in (_LOCALAI, _LMSTUDIO, _VLLM, _OLLAMA_NIMBLE, _CONFIGURED):
+    for s in (_LOCALAI, _LMSTUDIO, _VLLM, _OLLAMA_NIMBLE, _CONFIGURED, _NKEEP, _ENGINE):
         assert dyva._is_ctx_overflow(s), s
+
+
+def test_parse_ctx_limit_reads_engine_wrapped_ceiling():
+    # The window (148992), not the prompt (264953), out of the LM Studio wrapper.
+    assert dyva._parse_ctx_limit(_ENGINE) == 148992
+
+
+def test_parse_ctx_limit_none_for_nkeep():
+    # The n_keep message names no window — no ceiling to record, but still an overflow.
+    assert dyva._parse_ctx_limit(_NKEEP) is None
+
+
+def test_ctx_overflow_skip_records_ceiling_and_skips_no_penalty(monkeypatch):
+    # The pre-win attempt helper: an overflow arriving as an `error` body/stream field must
+    # record the host's reported ceiling and SKIP (no reputation penalty), exactly like the
+    # HTTP-status branch — not fall through to failed().
+    recorded = []
+    monkeypatch.setattr(dyva, "mark_ctx_limit", lambda h, m, n: recorded.append((h, m, n)))
+    async def _noop_broadcast(*a, **k):
+        return None
+    monkeypatch.setattr(dyva, "broadcast_activity", _noop_broadcast)
+    skip = lambda detail: ("skip", detail)
+
+    out = asyncio.run(dyva._ctx_overflow_skip("http://h", "m", "m-full", _ENGINE, 1.0, "w", skip))
+    assert out[0] == "skip"
+    assert recorded == [("http://h", "m-full", 148992)]
+
+    # n_keep overflow: still a skip, ceiling None (nothing to record).
+    recorded.clear()
+    out = asyncio.run(dyva._ctx_overflow_skip("http://h", "m", "m-full", _NKEEP, 1.0, "w", skip))
+    assert out[0] == "skip"
+    assert recorded == [("http://h", "m-full", None)]
+
+
+def test_ctx_overflow_skip_returns_none_for_non_overflow(monkeypatch):
+    # A genuine error (not overflow) must fall through to the caller's failure handling.
+    async def _noop_broadcast(*a, **k):
+        return None
+    monkeypatch.setattr(dyva, "broadcast_activity", _noop_broadcast)
+    skip = lambda detail: ("skip", detail)
+    out = asyncio.run(dyva._ctx_overflow_skip("http://h", "m", "m-full",
+                                              "CUDA out of memory", 1.0, "w", skip))
+    assert out is None
 
 
 def test_is_ctx_overflow_ignores_normal_text():

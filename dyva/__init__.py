@@ -4256,6 +4256,10 @@ _CTX_OVERFLOW_PHRASES = (
     "maximum context length",
     "context size has been exceeded",
     "configured context size is",
+    # llama.cpp when the kept-prompt (n_keep) is larger than the loaded window. Carries no
+    # window number (nothing for _parse_ctx_limit), but it is still a prompt-too-big reject,
+    # not a bad host — recognise it so it skips instead of dinging reputation.
+    "tokens to keep from the initial prompt",
 )
 
 
@@ -4306,6 +4310,28 @@ def mark_ctx_limit(host, model, n_ctx):
         db.commit()
     except Exception as e:
         log.debug(f"mark_ctx_limit failed: {e}")
+
+
+async def _ctx_overflow_skip(host, model, full, emsg, dur, wid, skip):
+    """Shared handling for a context-overflow reject that arrives as an `error` BODY/stream
+    field during the race (attempt pre-win), the way LM Studio's "Engine protocol predict"
+    wrapper, the n_keep message, and some ollama shims deliver it. Records the host's
+    reported window ceiling and returns a no-penalty `skip` — the prompt didn't fit THIS
+    host's CURRENT window, which the operator can reload bigger; the host still serves
+    smaller prompts fine. Returns None when `emsg` isn't an overflow, so the caller proceeds
+    to its normal failure handling.
+
+    Without this, a body/stream overflow fell through to failed(): it dinged the host's
+    reputation (a good host demoted for refusing an oversized prompt) AND discarded the
+    reported ceiling, so the race kept re-trying the same too-small host. Mirrors the
+    HTTP-error-status branch's mark_ctx_limit + won't-fit skip so all transports record the
+    same way (see _is_ctx_overflow's dialect list)."""
+    if not _is_ctx_overflow(emsg):
+        return None
+    mark_ctx_limit(host, full, _parse_ctx_limit(emsg))
+    await broadcast_activity(host, model, "warming",
+        f"won't fit: {host}@{model} - {emsg[:200]}", duration=dur, wid=wid)
+    return skip(emsg[:200])
 
 
 def mark_empty_length(host, model):
@@ -9787,6 +9813,12 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
                         f"stale model: {host}@{model} - {full} needs re-pull (old format)",
                         duration=dur, wid=wid)
                     return skip(_emsg[:200])
+                # Prompt too big for THIS host's window (LM Studio "Engine protocol predict",
+                # the n_keep message, …) arriving as an error BODY, not an HTTP status —
+                # record the ceiling + skip, don't ding reputation. (See _ctx_overflow_skip.)
+                _ov = await _ctx_overflow_skip(host, model, full, _emsg, dur, wid, skip)
+                if _ov is not None:
+                    return _ov
                 await _collect_err(f"{host}: {data['error']}")
                 await broadcast_activity(host, model, "failed",
                     f"failure: {host}@{model} - error: {data['error']}", duration=dur, wid=wid)
@@ -9853,6 +9885,11 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
                     f"stale model: {host}@{model} - {full} needs re-pull (old format)",
                     duration=dur, wid=wid)
                 return skip(_emsg[:200])
+            # Same overflow, arriving as the first STREAM chunk's error field — record the
+            # ceiling + skip (no penalty) instead of failing the host. (See _ctx_overflow_skip.)
+            _ov = await _ctx_overflow_skip(host, model, full, _emsg, dur, wid, skip)
+            if _ov is not None:
+                return _ov
             await _collect_err(f"{host}: {first['error']}")
             await broadcast_activity(host, model, "failed",
                 f"failure: {host}@{model} - error: {first['error']}", duration=dur, wid=wid)
