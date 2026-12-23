@@ -900,21 +900,33 @@ def _is_ip_literal(h):
 
 
 async def _resolve_ipv4(host, timeout=None):
-    """First IPv4 A record for a hostname, or None. Runs getaddrinfo off the
-    event loop, BOUNDED by `timeout`: a hostname whose resolver is dead or slow
-    must not hang the check past its --ct. getaddrinfo has no native async
-    cancel, so it is wrapped in wait_for and abandoned (the orphaned lookup
-    finishes on its own) — returning None just means the directip fallback is
-    skipped for this host, not that the host is failed."""
+    """First IPv4 A record for a hostname, or None. Resolves via aiohttp's
+    AsyncResolver (aiodns/c-ares — a declared dep, and already aiohttp's own
+    DefaultResolver for the probe connections here), BOUNDED by `timeout`: a
+    hostname whose resolver is dead or slow must not hang the check past its --ct.
+
+    Why not loop.getaddrinfo: it runs on the default ThreadPoolExecutor and has NO
+    native async cancel, so a timed-out lookup was ABANDONED — the blocked thread
+    survived and asyncio.run's shutdown_default_executor() JOINED it at the end of the
+    run (the check-new/check-stdin "hang at the end of the list"). A c-ares query is
+    genuinely cancellable, so wait_for CANCELS it and leaves no joinable thread.
+
+    Returning None just means the directip fallback is skipped for this host, not that
+    the host is failed."""
+    resolver = aiohttp.AsyncResolver()
     try:
-        coro = asyncio.get_event_loop().getaddrinfo(
-            host, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        coro = resolver.resolve(host, 0, family=socket.AF_INET)
         infos = await (asyncio.wait_for(coro, timeout) if timeout else coro)
-    except (socket.gaierror, OSError, UnicodeError, asyncio.TimeoutError):
+    except (OSError, UnicodeError, asyncio.TimeoutError, aiohttp.ClientError,
+            asyncio.CancelledError):
         return None
+    except Exception:
+        return None
+    finally:
+        await resolver.close()
     for info in infos:
-        if info[0] == socket.AF_INET:
-            return info[4][0]
+        if info.get("family") == socket.AF_INET and info.get("host"):
+            return info["host"]
     return None
 
 
