@@ -3173,7 +3173,7 @@ def load_servers():
 def _pool_index():
     """Normalised pool for the matching pass — built once per load_servers() object and
     reused until the pool is reloaded. Each entry is (raw_record, server, service, provider,
-    model_recs) where model_recs is a list of (raw_name, lower, canon, is_embed, is_cloud).
+    model_recs) where model_recs is a list of (raw_name, lower, canon, is_embed, is_cloud, is_fake).
     This moves the per-(host,model) lower()/canon_pattern()/embed+cloud work that
     _find_servers_raw used to repeat on EVERY call out of the hot path (keyed to the pool
     object identity: load_servers rebuilds a new list on invalidation, never mutates it)."""
@@ -3186,8 +3186,16 @@ def _pool_index():
         mrecs = []
         for m in s.get("models", []) or []:
             lo = m.lower()
+            # `fake` = a fraudulent commercial-name entry (bare claude-opus-4 / gpt-4o /
+            # confirmed rename / scanner-injected junk path). Precomputed here, ONCE per pool
+            # load, so the hot matching loop in _find_servers_raw drops it with a bool test
+            # instead of re-running three regexes over ~85k models on every request. Mirrors
+            # exactly what the dashboard catalog hides (_dashmodels), so a name that's
+            # unroutable is also unlisted. Open-base distillations (…-claude-4.6-opus-distilled)
+            # are NOT fake (they carry a real base) and stay routable.
+            fake = _is_fake_name(m) or _is_commercial_imposter(m) or _is_junk_model(m)
             mrecs.append((m, lo, canon_pattern(m), "embed" in lo,
-                          bool(_POOL_CLOUD_RE.search(m))))
+                          bool(_POOL_CLOUD_RE.search(m)), fake))
         idx.append((s, s.get("server", ""), s.get("service"),
                     (s.get("provider") or "").lower(), mrecs))
     _pool_index_cache = idx
@@ -6630,13 +6638,19 @@ def _find_servers_raw(sub, caps=None):
             continue
         if host in cooling:
             continue
-        # One pass: pattern-match AND drop embedders. Embedding models can't chat, so a plain
-        # text query ("qwen3") must not sweep in "qwen3-embedding:0.6b"; it's per-MODEL, since a
-        # host may serve qwen3:8b AND qwen3-embedding:0.6b (both match "qwen3") — keep the chat
-        # one. Carry (raw, canon, is_cloud) so the cloud check and reputation keys below reuse
+        # One pass: pattern-match, drop embedders, AND drop fraudulent commercial-name entries.
+        # Embedding models can't chat, so a plain text query ("qwen3") must not sweep in
+        # "qwen3-embedding:0.6b"; it's per-MODEL, since a host may serve qwen3:8b AND
+        # qwen3-embedding:0.6b (both match "qwen3") — keep the chat one. A `fake` entry (bare
+        # claude-opus-4 / gpt-4o / confirmed rename / scanner junk, precomputed in _pool_index)
+        # is never a real pull: matching it would fan a worker out to a host that can't serve it,
+        # so it's dropped here exactly as the catalog hides it — a `claude-opus-4` request then
+        # matches nothing and gets the clean no-hosts 404, no contact and no host penalty.
+        # Carry (raw, canon, is_cloud) so the cloud check and reputation keys below reuse
         # the precomputed forms instead of recomputing canon_pattern(m)/regex per model.
-        recs = [(raw, ca, cl) for (raw, lo, ca, emb, cl) in mrecs
-                if raw and raw.strip() and (_match_all or _mm(lo)) and (_sub_embed or not emb)]
+        recs = [(raw, ca, cl) for (raw, lo, ca, emb, cl, fake) in mrecs
+                if raw and raw.strip() and not fake
+                and (_match_all or _mm(lo)) and (_sub_embed or not emb)]
         if not recs:
             continue
         if not _sub_cloud and any(cl for _r, _c, cl in recs):
