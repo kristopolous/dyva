@@ -7949,7 +7949,6 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
                     await asyncio.sleep(_RETRY_POLL)   # parked retries pending — stay alive
                     continue
                 return                                 # nothing left to try
-            await _worker_checked(wwid)
             # Tag per-host attempt lines with the JOB wid (wwid), not the asyncio task name
             # (current_task().get_name() = "Task-N", whose tail is a meaningless global counter
             # like "-4822"). The feed and the worker card both group/filter by the job wid's
@@ -8007,6 +8006,12 @@ async def _race_hosts(entries, attempt, key, job_wid=None, workers=None, host_of
             tried += 1              # a REAL attempt (host leased, about to run) — this,
                                    # not a take or a retry re-pull, is what `tried` counts,
                                    # so coverage/`spent` mean what they say.
+            # The /workers card's host counter increments HERE, at the real attempt — NOT at
+            # the take site above, where a banker-leased/parked host that opened no socket and
+            # got re-polled every _RETRY_POLL would recount each poll, inflating "checked" into
+            # a meaningless number (310 shown for a dozen real contacts). checked == tried: the
+            # count is hosts a socket was actually opened to.
+            await _worker_checked(wwid)
             def _log_done(outcome_str, detail=None, tokens=None, _rec=_rec, _astart=_astart):
                 _rec["finish_time"] = time.time()
                 _rec["generation_time"] = _rec["finish_time"] - _astart
