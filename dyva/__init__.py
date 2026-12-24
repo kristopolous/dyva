@@ -4493,8 +4493,10 @@ def _decision_is_request_reject(code, text):
     has been exceeded". Such a rejection is OUR oversized payload and comes back identically
     on every host, so penalising it walks one request across the whole pool marking every
     decision host bad (the pathology the 400 handler guards against, generalised). A genuine
-    host failure — a crashed/terminated runner 500, OOM, 502, 404, timeout — must NOT match,
-    so it still penalises and sinks out of the race."""
+    host failure — a crashed/terminated runner 500, OOM, 502, timeout — must NOT match,
+    so it still penalises and sinks out of the race. (A 404 is NOT a host failure: it's the
+    host answering that it doesn't serve this model — a no-penalty skip, handled by
+    _is_model_absent before this is reached.)"""
     if code == 413:
         return True
     if code == 500:
@@ -7498,6 +7500,19 @@ def _is_no_chat(text):
     return "does not support chat" in (text or "").lower()
 
 
+def _is_model_absent(code, text=None):
+    """True when a host ANSWERED that it doesn't have the model (or endpoint) we asked for
+    — any HTTP 404. A 404 means the host is UP and reachable (a down host refuses the
+    connection or times out; it never 404s) and that what the ROUTER sent — a model this
+    host doesn't serve (unloaded / renamed / a stale routing row), or an endpoint it
+    doesn't speak — isn't here. That is a routing/request mismatch caused by what WE sent,
+    never a host-health signal, so the race SKIPs it with NO reputation penalty (same
+    family as "does not support chat/tools"). Marking it bad walked one misrouted request
+    across the pool, deranking healthy hosts — the exact poisoning we forbid. `text` is
+    accepted for symmetry/logging but the verdict is the status alone."""
+    return code == 404
+
+
 def record_verdict(host, key, outcome, sticky_key=None):
     """The one place a race turns a verdict into reputation.
 
@@ -9774,6 +9789,15 @@ async def _race_servers(session, model, servers, payload, do_stream, endpoint="/
             if _is_no_chat(body):
                 await broadcast_activity(host, model, "trial",
                     f"no chat: {host}@{model} - {full} is decision-only (does not support chat)",
+                    duration=dur, wid=wid)
+                return skip(detail)
+            # The host answered 404: it's up, it just doesn't have THIS model (unloaded /
+            # renamed / stale routing row) or endpoint. A routing mismatch from what we
+            # sent, not a bad host — skip (no penalty) so one misrouted model can't walk
+            # the pool deranking healthy hosts. A down host never 404s.
+            if _is_model_absent(code, body):
+                await broadcast_activity(host, model, "trial",
+                    f"model absent: {host}@{model} - {full} not served here (404)",
                     duration=dur, wid=wid)
                 return skip(detail)
             await broadcast_activity(host, model, "failed",
@@ -15354,6 +15378,16 @@ async def handle_systemone(request):
                 # nothing, no reputation hit.
                 client_err.append(" ".join(text.split())[:300])
                 return skip(f"request too large (HTTP {code})")
+            if _is_model_absent(code, text):
+                # The host is up but doesn't serve THIS decision model (an alias like
+                # !saseo.jev -> nimble-v3|glide can match a host whose copy is unloaded /
+                # renamed / a stale row). Routing mismatch from what we sent, not a bad
+                # host — SKIP, no penalty, so one misrouted model can't walk the decision
+                # pool marking healthy hosts bad.
+                await broadcast_activity(host, model, "trial",
+                    f"model absent: {host}@{model} - not served here (404)",
+                    duration=time.time() - t0, wid=wid)
+                return skip("model absent (HTTP 404)")
             detail = f"HTTP {code}: {' '.join(text.split())[:160]}"
             await broadcast_activity(host, model, "failed",
                 f"failure: {host}@{model} - {detail}", duration=time.time() - t0, wid=wid)
