@@ -1762,6 +1762,9 @@ def _worker_snapshot():
 
             "done": bool(done),
             "ok": w.get("ok"),
+            # Client dropped the connection before any answer was delivered — a terminal
+            # state distinct from a delivered answer or a host failure (see _mark_worker_disconnected).
+            "disconnected": bool(w.get("disconnected")),
             # token accounting: prompt (upstream) / completion (downstream), the
             # num_ctx window sent, and whether the prompt filled it (truncation).
             "ptoks": w.get("ptoks"),
@@ -2091,6 +2094,19 @@ def _idle_first(hosts):
     return sorted(hosts, key=lambda h: (_inflight.get(h, 0) + (1 if is_active(h) else 0)))
 
 
+def _mark_worker_disconnected(wid):
+    """Record that the CLIENT dropped the connection before the answer was delivered — a
+    distinct terminal state for the worker audit trail, NOT a delivered answer (ok) and NOT
+    a host failure. Only the empty-handed case reaches here: a burst client that closes the
+    socket AFTER it has its answer is a completed job (see the status=='client' partial>0
+    gate), so this is set only on a pre-first-byte drop. The card then reads 'client gone'
+    and the job record logs outcome 'client_disconnected' instead of a blank ✓ that looked
+    like a success."""
+    w = _workers.get(wid)
+    if w is not None:
+        w["disconnected"] = True
+
+
 async def _unregister_worker(wid, ok=None):
     w = _workers.get(wid)
     if not w:
@@ -2099,6 +2115,8 @@ async def _unregister_worker(wid, ok=None):
     w["done"] = time.time()
     if ok is None:
         ok = w.get("found") is not None   # found a host and ran = success
+    if w.get("disconnected"):
+        ok = False                        # the client dropped — a placed host, nothing delivered
     w["ok"] = bool(ok)
     w["phase"] = None
     w["stop"] = lambda: None
@@ -2146,7 +2164,8 @@ async def _unregister_worker(wid, ok=None):
             "candidates": w.get("race_cand"),
             "tried": w.get("race_tried"),
             "won": w["ok"],
-            "outcome": "completed" if w["ok"] else "failed",
+            "outcome": ("client_disconnected" if w.get("disconnected")
+                        else "completed" if w["ok"] else "failed"),
             "req_caps": w.get("req_caps"),
             "tools_offered": bool(w.get("tools_offered")),
             "prompt_tokens": w.get("ptoks"),
@@ -2166,11 +2185,12 @@ async def _unregister_worker(wid, ok=None):
             "started": w.get("race_started"),
             "permit": w.get("race_permit"),
             "hedge_cut": w.get("hedge_cut"),   # 'connect_wait' when warm-connect-wait released insurance early
-            "stalled": bool(not w["ok"] and w.get("race_spent") is False
+            "stalled": bool(not w["ok"] and not w.get("disconnected")
+                            and w.get("race_spent") is False
                             and (w.get("race_tried") or 0) < (w.get("race_cand") or 0)),
             "race": w.get("race"),
         })
-        if (not w["ok"] and w.get("race_spent") is False
+        if (not w["ok"] and not w.get("disconnected") and w.get("race_spent") is False
                 and (w.get("race_tried") or 0) < (w.get("race_cand") or 0)):
             log.warning("race STALLED [%s]: failed after trying %s/%s candidates without "
                         "exhausting the pool (started=%s permit=%s)", w.get("model_query"),
@@ -10603,6 +10623,7 @@ async def _forward_stream(request, response, resp, first_line, host, full, opena
         await response.prepare(request)
     except _STREAM_BREAK_ERRORS:
         log.debug("Client disconnected before response headers sent")
+        _mark_worker_disconnected(wid)   # placed a host, client gone before first byte
         await resp.release()
         return
     # Re-arm the worker's Stop/Skip handles onto THIS committed stream (mirrors the
@@ -10841,6 +10862,7 @@ async def _stream_chat_failover(request, session, model, servers, opayload,
             await response.prepare(request)
         except _STREAM_BREAK_ERRORS:
             log.debug("Client disconnected before response headers sent")
+            _mark_worker_disconnected(job_wid)   # placed a host, client gone before first byte
             await resp.release()
             return response
 
@@ -10934,6 +10956,10 @@ async def _stream_chat_failover(request, session, model, servers, opayload,
             # (partial[0] = content chars, partial[1] = tool-call-argument chars.)
             if (len(partial[0]) + partial[1]) == 0:
                 _abandon_dropped_host(host, full)
+                # Audit trail: nothing was delivered, so this is a client-gone terminal state,
+                # not a blank success. (partial>0 = the client got its answer then closed — a
+                # completed job; don't flag that.)
+                _mark_worker_disconnected(job_wid)
             break
         if status == "empty":
             # Finished cleanly but delivered NOTHING — the whole answer went into the

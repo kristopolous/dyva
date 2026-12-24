@@ -670,6 +670,9 @@ table.hd-model-kv td.hd-kv-k{color:var(--text-faint);white-space:nowrap}
 .wk-seg{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-dim);padding-bottom:0px;border-bottom:1px solid transparent}
 .wk-find{border-bottom-color:var(--accent)}
 .wk-run{border-bottom-color:#39d353;flex:1 1 auto}
+/* client dropped before any answer: the run underline goes from success-green to warn,
+   so a 'client gone' job is told apart from a clean ✓ at a glance. */
+.worker-disconnected .wk-run{border-bottom-color:var(--warn)}
 .wk-time{color:var(--text-faint);white-space:nowrap;flex:0 0 auto}
 /* a job that never secured a host: a quiet line, not an alarm */
 .wk-seg.nofind{border-bottom-color:var(--border-strong)}
@@ -3235,7 +3238,9 @@ function paintTimeline(tl,w,total,checkedStr){
   find.textContent=timerText(findSecs)+' '+_checkGlyph(w,findSecs)+' '+checked;
   run.style.display='';
   var runSecs=Math.max(0,total-findSecs);
-  var label=w.done?(w.ok===false?'stopped':''):'running';   // 'ran' dropped
+  // done states: 'client gone' (client dropped before delivery), 'stopped' (operator/host
+  // fail), '' (clean success). A disconnect is its own audit outcome, not a blank success.
+  var label=w.done?(w.disconnected?'client gone':(w.ok===false?'stopped':'')):'running';
   // tps after the duration: completion tokens / run seconds — "1.9s 30tps running"
   var tps='';
   if(w.ctoks&&runSecs>0){var _v=w.ctoks/runSecs;_v=_v<5?Math.round(_v*10)/10:Math.round(_v);if(_v>0)tps=' '+_v+'t/s';}
@@ -3270,7 +3275,7 @@ function renderWorkers(workers){
   if(!arr.length){c.innerHTML='<div class="workers-empty">No workers yet</div>';return}
   function buildCard(w){
     var card=document.createElement('div');card.className='worker-card'
-      +(w.done?' worker-done'+(w.ok===false?' worker-failed':''):'');
+      +(w.done?' worker-done'+(w.ok===false?' worker-failed':'')+(w.disconnected?' worker-disconnected':''):'');
     card.setAttribute('data-wid',w.wid);
     // Everything the live worker-filter box matches against: routing key, resolved
     // model, host address, service, kind. One lowercased haystack per card.
