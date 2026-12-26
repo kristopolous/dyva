@@ -23451,10 +23451,31 @@ def _wf_remap_files(graph, info):
 
 def _wf_patch(graph, prompt, seed, start_image=None):
     """Set the request's prompt/seed (and start image for i2v) into a reference
-    graph, leaving its wiring intact. Prompt goes to the PrimitiveStringMultiline
-    the positive encoder reads; seeds to the noise nodes; negative prompt is left
-    as the template's."""
+    graph, leaving its wiring intact. The positive prompt reaches whichever of the
+    three conventions a graph uses — the PrimitiveStringMultiline the LTX positive
+    encoder reads, an inline `CLIPTextEncode.text` the wan graph wires straight to a
+    sampler's `positive`, or the inline `prompt` on a MiniMax-H3 node. Seeds go to the
+    noise/sampler nodes; the negative prompt is left as the template's.
+
+    The old patcher only knew PrimitiveStringMultiline, so wan2.1-t2v (inline positive
+    CLIPTextEncode) and minimax-h3 (inline MiniMaxH3*.prompt) silently kept their
+    placeholder — a request came back as the template's 'garden of roses' default."""
     g = json.loads(json.dumps(graph))
+    # Node ids a sampler/guider reads as POSITIVE vs NEGATIVE conditioning, ONE hop only.
+    # One hop is deliberate: wan wires `positive` straight to its positive CLIPTextEncode
+    # (caught here), while LTX routes `positive` through LTXVConditioning/CFGGuider nodes
+    # that carry pos on slot 0 and neg on slot 1 of the SAME node — so a deeper, slot-blind
+    # walk would mark LTX's inline negative as positive and overwrite it. LTX's real positive
+    # is link-fed from a Primitive (text is a list, not a str) and is handled by the
+    # PrimitiveStringMultiline branch instead, so one hop leaves LTX entirely untouched.
+    def _direct(slot):
+        ids = set()
+        for node in g.values():
+            inp = node.get("inputs") if isinstance(node, dict) else None
+            if isinstance(inp, dict) and isinstance(inp.get(slot), list) and len(inp[slot]) == 2:
+                ids.add(str(inp[slot][0]))
+        return ids
+    _pos_only = _direct("positive") - _direct("negative")
     for nid, node in g.items():
         if not isinstance(node, dict):
             continue
@@ -23464,6 +23485,10 @@ def _wf_patch(graph, prompt, seed, start_image=None):
             continue
         if ct == "PrimitiveStringMultiline" and isinstance(inp.get("value"), str) and prompt:
             inp["value"] = prompt
+        elif ct == "CLIPTextEncode" and nid in _pos_only and isinstance(inp.get("text"), str) and prompt:
+            inp["text"] = prompt          # wan: inline positive prompt wired to KSampler.positive
+        elif isinstance(ct, str) and ct.startswith("MiniMaxH3") and isinstance(inp.get("prompt"), str) and prompt:
+            inp["prompt"] = prompt        # minimax-h3: the prompt rides directly on the video node
         elif "noise_seed" in inp and not isinstance(inp["noise_seed"], list):
             inp["noise_seed"] = seed
         elif ct in ("KSampler", "KSamplerAdvanced") and "seed" in inp and not isinstance(inp["seed"], list):
