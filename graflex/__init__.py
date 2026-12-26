@@ -484,6 +484,23 @@ def _hunter_auth():
 # the exact -i value to resume with
 _RUN_TS = None
 
+
+def _run_ts():
+    """The session id for THIS process run — ONE %Y%m%d%H%M%S string, pinned once.
+
+    Snapshot/failure writers call this instead of a bare `datetime.now(...%S)` fallback.
+    The old `_RUN_TS or now()` recomputed the timestamp to the current SECOND on every
+    write, so a run whose entry point forgot to pin `_RUN_TS` scattered its hosts across a
+    brand-new /tmp/graflex/<second>/ dir per second. Pinning here on first use makes that
+    structurally impossible: the first write fixes the id and every later write in the run
+    reuses it, whatever path got here. Entry points still pin it up front (for the
+    'resume with -i <ts>' log); this is the floor under them."""
+    global _RUN_TS
+    if not _RUN_TS:
+        from datetime import datetime, timezone
+        _RUN_TS = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    return _RUN_TS
+
 SERVICE_CONFIG = {
     "a1111": {
         "port": 7860,
@@ -704,10 +721,9 @@ def _save_check_snapshot(host, port, data):
     check_time, and the raw payload are all stored in a super-structure inside the
     file. The date is the active session run_ts when resuming (-i) so already-saved
     hosts are skippable."""
-    from datetime import datetime, timezone
     hostport = f"{host}:{port}"
     ident = _host_ident(hostport)
-    date = _RUN_TS or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    date = _run_ts()          # ONE session dir for the whole run (never a fresh per-second one)
     tmp_dir = os.path.join("/tmp/graflex", date, "check")
     os.makedirs(tmp_dir, exist_ok=True)
     with open(os.path.join(tmp_dir, f"{ident}.json"), "w", encoding="utf-8") as f:
@@ -740,8 +756,7 @@ def _check_snapshot_idents(run_ts):
 def _check_failed_path(run_ts):
     """Session-scoped record of hosts that failed their check, alongside the
     per-host success snapshots under /tmp/graflex/{run_ts}/."""
-    from datetime import datetime, timezone
-    date = run_ts or _RUN_TS or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    date = run_ts or _run_ts()   # the run's ONE session dir (see _run_ts), never a per-second one
     return os.path.join("/tmp/graflex", date, "failed.json")
 
 
@@ -3849,6 +3864,13 @@ async def _check_working(service, name=None, check_timeout=60, workers=10, sessi
     global _RUN_TS
     if session:
         _RUN_TS = session
+    elif not _RUN_TS:
+        # Pin ONE session id for the whole run, exactly as _check_all does. Without this,
+        # _save_check_snapshot's `_RUN_TS or now(...%S)` fallback recomputed the timestamp
+        # to the current SECOND on every host write — scattering a multi-second rescan across
+        # a brand-new /tmp/graflex/<second>/check dir per second instead of one session dir.
+        _RUN_TS = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        log.info(f"check session {_RUN_TS} — resume with -i {_RUN_TS}")
 
     if name is None:
         name = service
@@ -4067,9 +4089,17 @@ def check_stdin(service=None, check_timeout=60, workers=10, session=None):
     working, anything else notworking+reason — soft-deleted (row + payload kept), so
     a transient failure self-heals on the next successful probe."""
     import sys as _sys
+    from datetime import datetime, timezone
     global _RUN_TS
     if session:
         _RUN_TS = session
+    elif not _RUN_TS:
+        # Pin ONE session id for the whole run, exactly as _check_all does. Without this,
+        # _save_check_snapshot's `_RUN_TS or now(...%S)` fallback recomputed the timestamp
+        # to the current SECOND on every host write — scattering the probed hosts across a
+        # brand-new /tmp/graflex/<second>/check dir per second instead of one session dir.
+        _RUN_TS = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        log.info(f"check session {_RUN_TS} — resume with -i {_RUN_TS}")
     # Populate the DB from the json files BEFORE looking hosts up in it — a
     # pre-migration store is empty, so without this every lookup would miss and every
     # host fall through to "unknown". _check_hosts runs this too, but only later.
