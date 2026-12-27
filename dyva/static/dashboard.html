@@ -3238,9 +3238,10 @@ function paintTimeline(tl,w,total,checkedStr){
   find.textContent=timerText(findSecs)+' '+_checkGlyph(w,findSecs)+' '+checked;
   run.style.display='';
   var runSecs=Math.max(0,total-findSecs);
-  // done states: 'client gone' (client dropped before delivery), 'stopped' (operator/host
-  // fail), '' (clean success). A disconnect is its own audit outcome, not a blank success.
-  var label=w.done?(w.disconnected?'client gone':(w.ok===false?'stopped':'')):'running';
+  // done states: a client disconnect carries no text — the orange run-bar
+  // (.worker-disconnected) is signal enough and the word 'client gone' ate the card.
+  // 'stopped' (operator/host fail) keeps its word; '' is a clean success.
+  var label=w.done?(w.disconnected?'':(w.ok===false?'stopped':'')):'running';
   // tps after the duration: completion tokens / run seconds — "1.9s 30tps running"
   var tps='';
   if(w.ctoks&&runSecs>0){var _v=w.ctoks/runSecs;_v=_v<5?Math.round(_v*10)/10:Math.round(_v);if(_v>0)tps=' '+_v+'t/s';}
