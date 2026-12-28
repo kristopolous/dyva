@@ -24878,8 +24878,12 @@ def edit_key(model_filter=None):
     single __edit__ sentinel condemned hosts far too broadly. The key is the
     query you searched with, canonicalised so flux*2, flux-2 and FLUX.2 all
     share one record: edit/flux2, and edit/* when nothing was named.
+
+    A `!alias` is expanded here before canonicalising, so the key is stable
+    whether the request named `!edit` or typed the alias body — the caller hands
+    us the raw query (for the worker label) and we resolve it to the real bucket.
     """
-    q = _sep_insensitive((model_filter or "").replace("*", "").replace("?", ""))
+    q = _sep_insensitive(expand_aliases(model_filter or "", ALIASES).replace("*", "").replace("?", ""))
     return f"edit/{q}" if q else EDIT_KEY
 # Editing runs a full diffusion sample on someone else's GPU, often a queued
 # one. Ten minutes is not generous, it's realistic.
@@ -25333,6 +25337,7 @@ def _edit_plan(info, model_filter=None, exclude=(), n_images=0, reasons=None):
     authoritative list of what is on disk — so a plan is only returned when
     every file the graph needs actually exists there.
     """
+    model_filter = expand_aliases(model_filter, ALIASES)   # resolve `!alias` here, like find_servers
     ckpts = _enum_options(info, "CheckpointLoaderSimple", "ckpt_name")
     unets = _enum_options(info, "UNETLoader", "unet_name")
     clips = _enum_options(info, "CLIPLoader", "clip_name")
@@ -25666,7 +25671,11 @@ _EDIT_AUX_DIR = re.compile(
 
 
 def _host_edit_models(host, model_filter=None):
-    """A host's cached edit-class models, optionally narrowed to a query."""
+    """A host's cached edit-class models, optionally narrowed to a query.
+
+    A `!alias` query is expanded here, not by the caller — so the handler keeps
+    the raw alias for the worker card while matching sees the resolved body."""
+    model_filter = expand_aliases(model_filter, ALIASES)
     out = []
     for s in load_servers():
         if s.get("server") != host:
@@ -25787,11 +25796,11 @@ async def _edit_read_request(request):
                 model = (await part.text()).strip()
             else:
                 params[name] = (await part.text()).strip()
-        # Expand a `!name` routing alias (e.g. `!edit`) to its body, exactly as the
-        # JSON branch below does — the chat's edit_image tool posts multipart, so
-        # without this an alias reached the matcher literally ("no edit model
-        # matching '!edit'") while typing the alias BODY worked.
-        return prompt, images, expand_aliases(model, ALIASES) or None, params
+        # Hand back the RAW model string, `!edit` alias and all. Expansion now
+        # lives in the matchers (edit_key / _host_edit_models / _edit_plan), the
+        # same way the text path expands inside find_servers — so the worker card
+        # and reputation key keep the alias the user searched with, not its body.
+        return prompt, images, model or None, params
 
     body = await request.json()
     prompt = str(body.get("prompt") or "").strip()
@@ -25811,9 +25820,9 @@ async def _edit_read_request(request):
               "aspect", "size"):
         if k in body:
             params[k] = body[k]
-    # A `!image`-style alias expands to its body before matching, so chat image edits can
-    # route through the same operator alias as generation.
-    _mf = expand_aliases(str(body.get("model") or "").strip(), ALIASES) or None
+    # Raw model string straight through to the matchers (which expand the alias
+    # themselves), same as the multipart branch above.
+    _mf = str(body.get("model") or "").strip() or None
     return prompt, images, _mf, params
 
 

@@ -6370,10 +6370,11 @@ async function runStream(chatId,chatCreated,chatTitle,model,msgs,bubble,depth,ex
             }else if(src){blobs.push({blob:await _editSourceBlob(src),name:src.name||'source.png'});}
             var efd=new FormData();
             efd.append('prompt',String(args.prompt||'').trim().slice(0,2000));
-            // Only forward a model the user actually asked for. Models like to
-            // fill optional fields with plausible-looking nonsense.
-            var em=String(args.model||'').trim();
-            if(em&&em.length<80)efd.append('model',em);
+            // Default to the operator's evergreen edit alias (!edit -> its body, a
+            // moving target the server expands); the trailing ,* means an undefined
+            // or deleted alias still falls back to the whole pool. Explicit model wins.
+            var em=String(args.model||'').trim()||'!edit,*';
+            if(em.length<80)efd.append('model',em);
             // Optional output shape the model asked for (same vocabulary as the video
             // tool). An aspect overrides keeping the source's proportions; size scales
             // the result. Unknown values are dropped so junk can't reach the host.

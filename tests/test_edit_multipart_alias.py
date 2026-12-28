@@ -1,14 +1,16 @@
-"""`_edit_read_request` must expand a `!name` routing alias on BOTH transports —
-`uv run pytest tests/test_edit_multipart_alias.py -q`.
+"""Image-edit aliases route like text aliases: the RAW `!name` rides through the
+handler (so the worker card and reputation key read `!edit`, not its body), and
+the MATCHERS expand it — `uv run pytest tests/test_edit_multipart_alias.py -q`.
 
-The bug this pins (seen live on `!edit`): the JSON branch of `_edit_read_request`
-runs `expand_aliases` on the `model`, but the multipart branch returned the raw
-string. The chat's `edit_image` tool posts multipart (FormData), so `model=!edit`
-reached the matcher literally and every host failed "no edit model matching
-'!edit'" — while typing the alias BODY (`flux*kontext,...`) worked, because it
-needs no expansion. The two are supposed to be identical.
+History: `_edit_read_request` used to expand the alias itself, on both transports.
+That fixed the literal-`!edit`-reached-the-matcher bug, but it threw away the alias
+before the worker was registered — so an edit job's card showed the expanded body
+(`flux*kontext,...`) while a text job's card showed `!saseo`. Expansion now lives
+in the leaf matchers (`edit_key`, `_host_edit_models`, `_edit_plan`), exactly as
+the text path expands inside `find_servers`; every caller passes the raw query.
 
-The parser is driven directly with a stub multipart request (no network, no DB).
+These pin both halves: the read layer keeps the alias, and the matcher resolves it.
+Driven directly with stub requests (no network, no DB).
 """
 import asyncio
 import os
@@ -43,7 +45,7 @@ class _Reader:
 
 
 class _Req:
-    """The slice of aiohttp's Request that _edit_read_request touches."""
+    """The slice of aiohttp's Request that _edit_read_request touches (multipart)."""
     def __init__(self, parts, ctype="multipart/form-data; boundary=x"):
         self.headers = {"Content-Type": ctype}
         self._parts = parts
@@ -52,21 +54,64 @@ class _Req:
         return _Reader(self._parts)
 
 
-def test_multipart_edit_expands_alias(monkeypatch):
+class _JsonReq:
+    """The JSON transport slice of the request."""
+    def __init__(self, body):
+        self.headers = {"Content-Type": "application/json"}
+        self._body = body
+
+    async def json(self):
+        return self._body
+
+
+def test_multipart_edit_keeps_raw_alias(monkeypatch):
     monkeypatch.setattr(dyva, "ALIASES", {"edit": EDIT_BODY})
     parts = [_Part("prompt", value="put them in a wombat costume"),
              _Part("model", value="!edit")]
     prompt, images, model, params = asyncio.run(
         dyva._edit_read_request(_Req(parts)))
     assert prompt == "put them in a wombat costume"
-    # THE BUG: multipart returned "!edit" raw; it must expand like the JSON branch.
-    assert model == EDIT_BODY
+    # The worker card / reputation key must see the alias the user searched with,
+    # not its expanded body — expansion happens in the matchers now.
+    assert model == "!edit"
+
+
+def test_json_edit_keeps_raw_alias(monkeypatch):
+    monkeypatch.setattr(dyva, "ALIASES", {"edit": EDIT_BODY})
+    prompt, images, model, params = asyncio.run(
+        dyva._edit_read_request(_JsonReq({"prompt": "hi", "model": "!edit,*"})))
+    assert model == "!edit,*"
 
 
 def test_multipart_no_model_is_none(monkeypatch):
-    # parity with the JSON branch, whose `expand_aliases(...) or None` yields None
-    # for a missing/blank model (meaning "any edit model").
+    # A missing/blank model still means "any edit model".
     monkeypatch.setattr(dyva, "ALIASES", {"edit": EDIT_BODY})
     prompt, images, model, params = asyncio.run(
         dyva._edit_read_request(_Req([_Part("prompt", value="hi")])))
     assert model is None
+
+
+def test_edit_key_resolves_alias(monkeypatch):
+    # `!edit` and its body share ONE reputation bucket — the key canonicalises the
+    # resolved body, so the alias doesn't get its own stray record.
+    monkeypatch.setattr(dyva, "ALIASES", {"edit": EDIT_BODY})
+    assert dyva.edit_key("!edit") == dyva.edit_key(EDIT_BODY)
+    assert dyva.edit_key("!edit,*") == dyva.edit_key(EDIT_BODY + ",*")
+
+
+def test_host_edit_models_resolves_alias(monkeypatch):
+    # The matcher must expand `!edit` and match the same host as its body — the
+    # "no edit model matching '!edit'" failure is guarded here now, not at read time.
+    monkeypatch.setattr(dyva, "ALIASES", {"edit": EDIT_BODY})
+    monkeypatch.setattr(dyva, "load_servers", lambda: [
+        {"server": "h1:8188", "service": "comfyui",
+         "models": ["flux1-kontext-dev.safetensors"]}])
+    monkeypatch.setattr(dyva, "model_classes", lambda m: {"edit"})
+    via_alias = dyva._host_edit_models("h1:8188", "!edit")
+    via_body = dyva._host_edit_models("h1:8188", EDIT_BODY)
+    assert via_alias and via_alias == via_body
+
+
+if __name__ == "__main__":
+    import pytest
+    raise SystemExit(pytest.main([__file__, "-v"]))
