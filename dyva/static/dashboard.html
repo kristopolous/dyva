@@ -3628,13 +3628,14 @@ function _peekCopy(btn){
 }
 function _peekCounts(){
   // the whole diagnosis in one phrase: how much CONTENT vs THINKING has come through. A straggler
-  // reading e.g. "0 content · 92k thinking" is unmistakably stuck in a reasoning loop; "0 · 0" is
+  // reading e.g. "0 content · 92k think" is unmistakably stuck in a reasoning loop; "0 · 0" is
   // a genuinely dead-silent hang. k-abbreviated so a 100M-char loop still fits.
   function n(x){return x>=100000?(Math.round(x/1000)+'k'):(x>=10000?((x/1000).toFixed(1)+'k'):String(x));}
   if(!_peekChars&&!_peekThink&&!_peekToks)return null;
-  // output tokens lead (content+thinking, the host's eval_count sense), char split follows
+  // output tokens lead (content+thinking, the host's eval_count sense), char split follows.
+  // 'think' not 'thinking chars' — shorter, so the footer stops wrapping on a phone.
   var tok=_peekToks?n(_peekToks)+' tok · ':'';
-  return tok+n(_peekChars)+' content'+(_peekThink?' · '+n(_peekThink)+' thinking':'')+' chars';
+  return tok+n(_peekChars)+' content'+(_peekThink?' · '+n(_peekThink)+' think':'')+' chars';
 }
 function _peekMeta(){
   var m=document.getElementById('wpMeta');if(!m)return;
@@ -3642,8 +3643,10 @@ function _peekMeta(){
   if(_peekDone){m.textContent='finished'+(c?' · '+c:'');m.className='wp-meta';return;}
   if(_peekLast){
     var secs=(Date.now()-_peekLast)/1000;
-    var sil=secs<1?'live':(secs.toFixed(secs<10?1:0)+'s since last token');
-    m.textContent=sil+(c?' · '+c:'');
+    // No 'live' word while streaming: this is the only state whose numbers move,
+    // so the motion itself says it's live. Silence still gets its "Ns since …" label.
+    var sil=secs<1?'':(secs.toFixed(secs<10?1:0)+'s since last token');
+    m.textContent=sil?sil+(c?' · '+c:''):(c||'live');
     m.className='wp-meta'+(secs>=10?' stall':'');   // 10s+ of silence mid-generation reads as stalled
     return;
   }
@@ -10999,7 +11002,7 @@ function renderStats(d){
   var tot=document.getElementById('statsTotals');
   // Whimsical "street value": what these free tokens would've cost elsewhere (t.cost, USD).
   var _cost=(typeof t.cost==='number'&&t.cost>0)?(' · ~$'+t.cost.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})):'';
-  if(tot)tot.textContent=_tokU((t.up||0)+(t.down||0))+' toks · '+_numU(t.reqs||0)+' reqs'+_cost+((d&&d.q)?' · "'+d.q+'"':'');
+  if(tot)tot.textContent=_tokU((t.up||0)+(t.down||0))+' tk · '+_numU(t.reqs||0)+' rq'+_cost+((d&&d.q)?' · "'+d.q+'"':'');
   _statsData=d||{};
   _renderStatsChart();   // usage bars at the active granularity (hour / day / week)
   _renderStatsTable();   // one table, driven by the active tab (model / family / host)
