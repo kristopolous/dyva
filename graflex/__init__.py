@@ -399,9 +399,10 @@ FOFA_WEB = "https://en.fofa.info/result"   # kept for the referer/origin headers
 # Static frontend app id baked into the FOFA SPA (same for every user); overridable
 # in case FOFA rotates it.
 FOFA_APP_ID = os.getenv("FOFA_APP_ID", "9e9fb94330d97833acfbc041ee1a76793f1bc691")
-# Results fetched per query (one page). The old HTML scrape got ~10/query; the API
-# lets us ask for more per query without extra requests. Tune via env.
-FOFA_SIZE = int(os.getenv("FOFA_SIZE", "100"))
+# Results fetched per query (one page). 50 matches the old web page size the account
+# used; too high for the tier trips "Insufficient Resource Access" (code 820004).
+# Tune via env.
+FOFA_SIZE = int(os.getenv("FOFA_SIZE", "50"))
 # Biases toward recently-seen (likelier-alive) hosts: the API `filter_type` value.
 # no_timerange drops it for a full-catalog sweep. It does NOT affect the cache-file
 # label (built from the query axes), so a resumed session still skips pages it
@@ -1873,6 +1874,12 @@ def _fetch_web(dry, service, combined, country=None, port=None, server=None, run
                 raise RuntimeError("rate limited")
             if "network unstable" in low_msg:
                 raise RuntimeError("network unstable")
+            # 820004 "Insufficient Resource Access Result Page" = the account's tier
+            # won't return a page this large; the query is fine, FOFA_SIZE is too high.
+            if code == 820004:
+                log.error(f"FOFA tier can't return {FOFA_SIZE} results/query ({message}) — "
+                          f"lower FOFA_SIZE in .env. Dropping query {combined!r} [{pname}].")
+                return None
             # Any other non-zero code: drop THIS query (resumable), don't stop the run.
             log.error(f"FOFA API error code={code} ({message}) on query {combined!r} [{pname}] — dropping")
             return None
@@ -3291,6 +3298,10 @@ def fetch(dry=False, curlify=False, service=None, query=None, name=None, servers
             svc = service or name or "unknown"
             hosts = _fetch_web(dry, svc, combined, country, port, server, run_ts, curlify=curlify, label=label, pname=service or name or "any", no_timerange=no_timerange)
             if hosts is None:
+                # A dropped query still made (or will make) a request — pace before the
+                # next one, or a run of drops hammers the API's throttle (429/45012).
+                if i < len(combos) - 1 and not dry and not curlify:
+                    time.sleep(sleep)
                 continue
 
             fresh = 0
