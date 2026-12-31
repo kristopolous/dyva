@@ -385,12 +385,28 @@ def _clean_cookie(value):
 
 
 FOFA_COOKIE = os.getenv("FOFA_COOKIE", "")
-FOFA_WEB = "https://en.fofa.info/result"
-# Appended to the FOFA result URL to bias toward recently-seen (likelier-alive)
-# hosts. Trial — set to "" to back out. It does NOT affect the cache-file label
-# (which is built from the query axes), so a resumed session still skips pages it
-# already fetched under the old, unfiltered URL.
-FOFA_FILTER = "&filter_type=last_month"
+# FOFA stopped server-rendering results into /result (it's now a client-side Nuxt
+# SPA that fetches them by XHR), so scraping that page's `data-clipboard-text` spans
+# returns an empty shell. We now call the same JSON search endpoint the SPA does.
+# It is authenticated by FOFA_AUTH (the `authorization` JWT from a logged-in browser
+# session) + FOFA_COOKIE (same session's cookie, incl. cf_clearance for Cloudflare);
+# grab both from devtools -> Network on an en.fofa.info search, and both expire
+# together (refresh together). The SPA also sends a `sign` param, but it is NOT
+# validated server-side, so we send a constant placeholder.
+FOFA_AUTH = os.getenv("FOFA_AUTH", "")
+FOFA_API = "https://api.fofa.info/v1/search"
+FOFA_WEB = "https://en.fofa.info/result"   # kept for the referer/origin headers
+# Static frontend app id baked into the FOFA SPA (same for every user); overridable
+# in case FOFA rotates it.
+FOFA_APP_ID = os.getenv("FOFA_APP_ID", "9e9fb94330d97833acfbc041ee1a76793f1bc691")
+# Results fetched per query (one page). The old HTML scrape got ~10/query; the API
+# lets us ask for more per query without extra requests. Tune via env.
+FOFA_SIZE = int(os.getenv("FOFA_SIZE", "100"))
+# Biases toward recently-seen (likelier-alive) hosts: the API `filter_type` value.
+# no_timerange drops it for a full-catalog sweep. It does NOT affect the cache-file
+# label (built from the query axes), so a resumed session still skips pages it
+# already fetched. Set FOFA_FILTER="" to back out.
+FOFA_FILTER = "last_month"
 
 SHODAN_KEY = _clean_cookie(os.getenv("SHODAN_KEY", ""))
 SHODAN_WEB = "https://www.shodan.io/search"
@@ -1762,37 +1778,51 @@ def _shodan_path(label, run_ts, svc="any"):
 
 def _fetch_web(dry, service, combined, country=None, port=None, server=None, run_ts=None, curlify=False, label="", pname="any", no_timerange=False):
     import base64
-    import re
     import requests
     import curlify as curlify_mod
 
     qb64 = base64.b64encode(combined.encode()).decode()
+    url = FOFA_API
     # FOFA_FILTER (filter_type=last_month) restricts results to hosts FOFA has seen
     # in the last month. no_timerange drops it so the FULL catalog comes back — for
     # small services (NOTIMERANGE=1 in graflex.sh) we can exhaustively check.
-    filt = "" if no_timerange else FOFA_FILTER
-    url = f"{FOFA_WEB}?qbase64={qb64}{filt}"
+    params = {
+        "qbase64": qb64,
+        "page": 1,
+        "size": FOFA_SIZE,
+        "ts": int(time.time() * 1000),
+        "lang": "en-US",
+        "sign": "placeholder",   # not validated server-side (see FOFA_AUTH note)
+        "app_id": FOFA_APP_ID,
+    }
+    if not no_timerange and FOFA_FILTER:
+        params["filter_type"] = FOFA_FILTER
 
     cookie_header = FOFA_COOKIE
 
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://en.fofa.info",
+        "Referer": "https://en.fofa.info/",
     }
+    if FOFA_AUTH:
+        headers["authorization"] = FOFA_AUTH
     if cookie_header:
         headers["Cookie"] = cookie_header
 
     if curlify:
-        req = requests.Request("GET", url, headers=headers)
+        req = requests.Request("GET", url, headers=headers, params=params)
         prepared = req.prepare()
         log.info(curlify_mod.to_curl(prepared))
         return []
 
     if dry:
         log.info(f"# query: {combined}")
-        log.info(f"# url: GET {url}")
-        log.info(f"# cookie: {cookie_header[:80]}...")
+        log.info(f"# url: GET {url}?qbase64={qb64}&size={FOFA_SIZE}"
+                 + (f"&filter_type={FOFA_FILTER}" if params.get('filter_type') else ""))
+        log.info(f"# auth: {FOFA_AUTH[:24]}...  cookie: {cookie_header[:48]}...")
         return []
 
     backoff = BACKOFF
@@ -1801,34 +1831,51 @@ def _fetch_web(dry, service, combined, country=None, port=None, server=None, run
     timeout_waited = 0
     while True:
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(url, headers=headers, params=params, timeout=30)
             resp.raise_for_status()
-            body = resp.text.lower()
-            # Cookie-expired = FOFA served the logged-OUT page, which renders a
-            # "Log in" button (class "el-button login-button"). Verified against 10,945
-            # captured FOFA pages: `login-button` appears in every logged-out response
-            # (444, all zero-result) and NEVER in a page that returned results (5,887) or
-            # a valid empty query (4,614). (NOT "logout" — that's the sign-out nav link
-            # present on EVERY logged-in page.) Hard stop; nothing works until the cookie
-            # is refreshed. Exit code 3.
-            if "login-button" in body:
-                log.error(f"FOFA cookie expired (logged out) — refresh FOFA_COOKIE in .env, "
-                          f"then resume with --id {run_ts}")
+            try:
+                payload = resp.json()
+            except ValueError:
+                # The API answers JSON. A non-JSON 200 is almost always a Cloudflare
+                # challenge/interstitial served because cf_clearance (in FOFA_COOKIE)
+                # expired — deterministic, like the old logged-out page, and nothing
+                # works until the cookie is refreshed. Hard stop (exit 3) so the operator
+                # fixes it; any other non-JSON body is logged and this query dropped.
+                low = resp.text.lower()
+                if any(m in low for m in ("just a moment", "cf-chl", "challenge-platform",
+                                          "cloudflare", "access is temporarily denied")):
+                    log.error(f"FOFA returned a Cloudflare challenge — refresh FOFA_COOKIE "
+                              f"(cf_clearance) and FOFA_AUTH in .env, then resume with --id {run_ts}")
+                    raise SystemExit(3)
+                log.error(f"FOFA returned non-JSON on query {combined!r} [{pname}] "
+                          f"(code={getattr(resp, 'status_code', '?')}, {len(resp.text)}b) — dropping")
+                return None
+            code = payload.get("code")
+            message = str(payload.get("message") or "")
+            low_msg = message.lower()
+            # code 0 = ok. The rest are FOFA API error codes seen live:
+            if code == 0:
+                break
+            # -23 "Token invalid" = dead JWT/cookie — the JSON analogue of the old
+            # logged-out page. Hard stop; nothing works until the creds are refreshed.
+            if code == -23 or "token invalid" in low_msg:
+                log.error(f"FOFA auth invalid ({message}) — refresh FOFA_AUTH and FOFA_COOKIE "
+                          f"in .env, then resume with --id {run_ts}")
                 raise SystemExit(3)
-            if "daily usage limit" in body:
+            if "daily usage limit" in low_msg:
                 out_path = _fofa_path(label, run_ts, pname)
                 if os.path.exists(out_path):
                     os.remove(out_path)
                 log.error(f"daily usage limit hit, resume by using --id {run_ts}")
                 raise SystemExit(2)
-            if "access is temporarily denied" in body:
-                log.error("FOFA access denied — IP flagged as a web crawler. Try again later or use a different IP/VPN.")
-                raise SystemExit(2)
-            if "rate limit" in body or "too many requests" in body or "api request frequency out of limit" in body:
+            # 45012 "API request frequency out of limit" = per-second throttle; back off.
+            if code == 45012 or "frequency out of limit" in low_msg or "rate limit" in low_msg or "too many requests" in low_msg:
                 raise RuntimeError("rate limited")
-            if "network unstable" in body:
+            if "network unstable" in low_msg:
                 raise RuntimeError("network unstable")
-            break
+            # Any other non-zero code: drop THIS query (resumable), don't stop the run.
+            log.error(f"FOFA API error code={code} ({message}) on query {combined!r} [{pname}] — dropping")
+            return None
         except RuntimeError as e:
             msg = str(e)
             if msg == "network unstable":
@@ -1907,40 +1954,55 @@ def _fetch_web(dry, service, combined, country=None, port=None, server=None, run
     with open(out_path, "w", encoding="utf-8", errors="replace") as f:
         f.write(resp.text)
 
-    hosts = _parse_fofa_html(out_path, service)
-    if not hosts:
-        page = getattr(resp, "text", "")
-        # FOFA's legit-empty marker is "No data for past <span>" — <span> varies with
-        # the filter_type (year/month/week/day), so match the period generically.
-        if not re.search(r"no data for past \w+", page.lower()):
-            log.warning(f"! no hosts parsed but 'no data for past <period>' not found in page (code={getattr(resp, 'status_code', '?')}, {len(page)}b, {out_path})")
-
-    return hosts
+    # code==0 is the only way we reach here, so empty assets = a genuinely-empty
+    # query (no warning). _parse_fofa_json warns only on a real shape mismatch
+    # (total>0 but nothing parsed).
+    return _parse_fofa_json(out_path, service)
 
 
 _last_result_file = ""
 
 
-def _parse_fofa_html(html_path, service):
-    import re
+def _parse_fofa_json(json_path, service):
+    """Parse the cached FOFA /v1/search JSON into host dicts. Each asset carries
+    `host` already as "ip:port"; we fall back to ip+port if it's missing. Dedups
+    within the page. Empty assets is a legit-empty query, returned as []."""
+    import json
 
     global _last_result_file
-    _last_result_file = html_path
+    _last_result_file = json_path
 
-    with open(html_path, encoding="utf-8", errors="replace") as f:
+    with open(json_path, encoding="utf-8", errors="replace") as f:
         content = f.read()
-
-    values = re.findall(r'data-clipboard-text="([^"]+)"', content)
-    if not values:
-        log.warning(f"! NO RESULTS from {html_path}")
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        log.warning(f"! NO RESULTS (unparseable JSON) from {json_path}")
         return []
+
+    data = payload.get("data") or {}
+    assets = data.get("assets") or []
 
     seen = set()
     hosts = []
-    for v in values:
-        host, port = _value_to_host_port(v)
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        raw = str(a.get("host") or "").strip()
+        if not raw:
+            ip = str(a.get("ip") or "").strip()
+            port = a.get("port")
+            if ip and port:
+                raw = f"{ip}:{port}"
+        if not raw:
+            continue
+        # The API `host` can be a bare "ip:port", a scheme URL ("https://ip:port"
+        # or "https://name" with no port), or a hostname — normalise to bare
+        # "host:port" via the same helper the old HTML scrape used, so both paths
+        # produce the identical key the check phase and dedup expect.
+        host, port = _value_to_host_port(raw)
         key = f"{host}:{port}"
-        if not host or not v.strip() or key in seen:
+        if not host or key in seen:
             continue
         seen.add(key)
         hosts.append({
@@ -1948,6 +2010,18 @@ def _parse_fofa_html(html_path, service):
             "host": key,
             "site": "fofa",
         })
+
+    # A shape change (FOFA renames the result fields) would silently return []; flag
+    # it only when the page says it had results but we parsed none.
+    if not hosts:
+        total = data.get("total") or data.get("size") or 0
+        try:
+            total = int(total)
+        except (TypeError, ValueError):
+            total = 0
+        if total > 0:
+            log.warning(f"! FOFA reported {total} results but none parsed — "
+                        f"result shape may have changed: {json_path}")
 
     return hosts
 
@@ -3107,8 +3181,10 @@ def fetch(dry=False, curlify=False, service=None, query=None, name=None, servers
                     time.sleep(sleep)
         hosts = pool
     else:
-        if not FOFA_COOKIE:
-            log.error("FOFA_COOKIE must be set in .env for the web method. See README for instructions on how to obtain it from your browser.")
+        if not FOFA_COOKIE or not FOFA_AUTH:
+            log.error("FOFA_COOKIE and FOFA_AUTH must both be set in .env for the web method — "
+                      "from devtools Network on an en.fofa.info search, copy the request Cookie "
+                      "into FOFA_COOKIE and the `authorization` header into FOFA_AUTH. See README.")
             return []
         from datetime import datetime
         run_ts = session or datetime.now().strftime("%Y%m%d%H%M%S")
@@ -4858,8 +4934,9 @@ def _install_mem_dump():
 def main():
     load_dotenv()
 
-    global FOFA_COOKIE, SHODAN_KEY
+    global FOFA_COOKIE, FOFA_AUTH, SHODAN_KEY
     FOFA_COOKIE = os.getenv("FOFA_COOKIE", "")
+    FOFA_AUTH = os.getenv("FOFA_AUTH", "")
     SHODAN_KEY = _clean_cookie(os.getenv("SHODAN_KEY", ""))
 
     # a Windows console codepage can't encode the — in our log lines; replace

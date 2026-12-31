@@ -36,9 +36,15 @@ pip install -e .
 Create a `.env` file:
 
 ```env
-# Required for -t fofa (default) — cookie header from your browser.
-# Omitting fofa_result_page_size makes FOFA default to 10 results/page.
-FOFA_COOKIE="fofa_theme=dark; fofa_token=...; fofa_result_page_size=50; ..."
+# Required for -t fofa (default). FOFA's results are fetched from its JSON search
+# API (api.fofa.info), the same one the website's SPA calls, which is authenticated
+# by BOTH of these from a logged-in browser session (DevTools > Network on an
+# en.fofa.info search): the request Cookie header (incl. cf_clearance for
+# Cloudflare) and the `authorization` header. They expire together — refresh both.
+FOFA_COOKIE="_ga=...; cf_clearance=...; ..."
+FOFA_AUTH="eyJhbGciOi..."         # the `authorization` request header, verbatim
+# Optional: results per query (default 100) and recency filter value.
+# FOFA_SIZE=100
 
 # Required for -t shodan — shodan.io session cookie.
 # Copy the polito cookie from your browser (or from a curl -b invocation).
@@ -634,7 +640,8 @@ More strategies are expected; the contract exists to leave room for them.
 
 | Error | Cause | Fix |
 |-------|-------|-----|
-| `FOFA_COOKIE must be set in .env for the web method` | The web fetch method requires a browser cookie to authenticate with FOFA's web interface. | Log into [fofa.info](https://en.fofa.info), open DevTools > Network, copy the `Cookie` header from any request, and set it as `FOFA_COOKIE` in `.env`. |
+| `FOFA_COOKIE and FOFA_AUTH must both be set in .env for the web method` | The fetch method calls FOFA's JSON search API, authenticated by the browser session's cookie **and** its `authorization` JWT header. | Log into [en.fofa.info](https://en.fofa.info), run a search, open DevTools > Network, pick the `api.fofa.info` request, and copy its `Cookie` header into `FOFA_COOKIE` and its `authorization` header into `FOFA_AUTH`. Both expire together. |
+| `FOFA auth invalid (... Token invalid ...)` or `Cloudflare challenge` | The `authorization` JWT and/or the `cf_clearance` cookie expired. | Refresh **both** `FOFA_AUTH` and `FOFA_COOKIE` from the browser (see above), then resume with `--id <session>`. |
 | `FOFA access denied — IP flagged as a web crawler` | FOFA has rate-limited or blocked your IP. The response contains `[-3000] IP access is abnormal`. | Wait a while, switch IPs (VPN/proxy), or try again later. This is a fatal error — graflex will not retry. |
 | `daily usage limit hit` | Free tier FOFA accounts are limited to 3000 queries/day. | Resume later with `--id <run_ts>` from the error message. |
 | `ZOOMEYE_COOKIE must be set in .env for --site zoomeye` | `-t zoomeye` needs your zoomeye.ai session cookie. | Log into [zoomeye.ai](https://www.zoomeye.ai), copy the whole `Cookie` header (DevTools > Network, or a `curl -b` invocation), and set it as `ZOOMEYE_COOKIE` in `.env`. It's a session token that expires — refresh it when zoomeye starts failing. |
