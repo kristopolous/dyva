@@ -15125,6 +15125,22 @@ EMBED_SMOKE_MIN_MARGIN = 0.10   # and at least this much closer than the odd one
 # INCONCLUSIVE result (unreachable) is cached in neither — it stays re-testable.
 _embed_verified = set()
 _embed_failed = set()
+# (host, full) that ANSWERED but returned no usable vector this run — skipped as a no-penalty
+# miss (NOT add_bad: may be a cold/transient 5xx, and the host advertised the model, so it's not
+# a client-caused reject either), re-tested on restart. Separate from _embed_failed (a CONFIRMED
+# fake, add_bad'd). Caching it is what stops a _sem_build fan-out re-smoking a dead embedder on
+# every builder, every call — the duplicated "embed smoke ... no embedding" feed spam.
+_embed_no_vector = set()
+# (host, full) -> Future: single-flight the smoke across concurrent callers. SEM_BUILD_CONCURRENCY
+# embed builders fan out over the SAME best-first host list at once (_sem_build), so without this
+# each would smoke — and log — the same top host simultaneously before any verdict is cached.
+_embed_inflight = {}
+
+# _embed_verify verdicts (a host a smoke was actually run against):
+EMBED_PASS = "pass"        # real embedder — trust it
+EMBED_FAKE = "fake"        # well-formed vectors, no semantic structure — fabricated; add_bad'd
+EMBED_NOVEC = "novec"      # answered but no vector — no-penalty skip for the run
+EMBED_UNREACH = "unreach"  # couldn't reach/complete the probe — no verdict, re-testable
 
 
 def _embed_cos(a, b):
@@ -15154,10 +15170,12 @@ def _embed_quality_ok(va, vb, vc,
 
 
 async def _embed_verify(session, host, full, model_in=None, wid=None):
-    """Run the embedding smoke against one host. Returns True (real embedder), False (a
-    fake/broken embedder — marked bad per (host,model) so find_servers drops it), or None
-    (couldn't reach/complete the probe — no verdict, re-testable). Mirrors _quick_probe's
-    gate role: it records the verdict, nothing more."""
+    """Run the embedding smoke against one host. Returns an EMBED_* verdict: PASS (real
+    embedder), FAKE (well-formed but meaningless vectors — marked bad per (host,model) so
+    find_servers drops it), NOVEC (answered but no vector — no-penalty skip), or UNREACH
+    (couldn't reach/complete the probe — no verdict, re-testable). Mirrors _quick_probe's gate
+    role: it records the verdict, nothing more. Callers go through _embed_gate, which caches
+    and single-flights this — don't call it directly."""
     model_in = model_in or full
     try:
         va = await _embed_one(session, host, full, EMBED_SMOKE_A)
@@ -15166,15 +15184,15 @@ async def _embed_verify(session, host, full, model_in=None, wid=None):
     except (asyncio.TimeoutError, aiohttp.ClientError, OSError) as e:
         await broadcast_activity(host, model_in, "failed",
             f"embed smoke: {host}@{model_in} - {type(e).__name__}", wid=wid)
-        return None
+        return EMBED_UNREACH
     if not (va and vb and vc):
         await broadcast_activity(host, model_in, "failed",
             f"embed smoke: {host}@{model_in} - no embedding", wid=wid)
-        return None
+        return EMBED_NOVEC
     if _embed_quality_ok(va, vb, vc):
         await broadcast_activity(host, model_in, "connected",
             f"embed smoke PASSED: {host}@{model_in}", wid=wid)
-        return True
+        return EMBED_PASS
     # Well-formed vectors with no semantic structure: a fabricated/broken embedder. Condemn
     # just this (host, model) embed pair (per-model, reversible) so every embedding consumer
     # routes around it; the honeypot's other models are left to their own smoke tests.
@@ -15183,7 +15201,46 @@ async def _embed_verify(session, host, full, model_in=None, wid=None):
     await broadcast_activity(host, model_in, "failed",
         f"embed smoke: {host}@{model_in} - FAKE, random vectors (sim={sim:+.3f})", wid=wid)
     log.warning(f"embed smoke FAKE {host} ({full}): similar-pair cos={sim:+.3f} (no structure)")
-    return False
+    return EMBED_FAKE
+
+
+async def _embed_gate(session, host, full, model=None, wid=None):
+    """Smoke-screen one (host, model) embed pair ONCE per run and share the verdict across
+    concurrent callers. Returns True (verified real — use it), False (skip this run: confirmed
+    fake or answered-with-no-vector), or None (unreachable — no verdict, re-testable). Wraps
+    _embed_verify with the pass/fail caches and an in-flight single-flight, so a _sem_build
+    fan-out of embed builders over the same best-first host list shares ONE probe, ONE verdict
+    and ONE feed line per host instead of each re-smoking (and re-logging) it in lockstep."""
+    key = (host, full)
+    if key in _embed_verified:
+        return True
+    if key in _embed_failed or key in _embed_no_vector:
+        return False
+    fut = _embed_inflight.get(key)
+    if fut is not None:
+        return await fut            # a peer is already smoking this pair — share its verdict
+    fut = asyncio.get_running_loop().create_future()
+    _embed_inflight[key] = fut
+    try:
+        verdict = await _embed_verify(session, host, full, model, wid=wid)
+        if verdict == EMBED_PASS:
+            _embed_verified.add(key)
+            out = True
+        elif verdict == EMBED_FAKE:
+            _embed_failed.add(key)       # add_bad already done inside _embed_verify
+            out = False
+        elif verdict == EMBED_NOVEC:
+            _embed_no_vector.add(key)    # no-penalty skip: host answered, just no vector
+            out = False
+        else:                            # EMBED_UNREACH: re-testable, cache nothing
+            out = None
+        fut.set_result(out)
+        return out
+    except BaseException as e:
+        fut.set_exception(e)
+        raise
+    finally:
+        _embed_inflight.pop(key, None)
 
 
 async def handle_api_embeddings(request):
@@ -15250,16 +15307,11 @@ async def handle_api_embeddings(request):
         # Without this the endpoint counts a fake's well-formed noise as a success and add_good's
         # it back to state='good', undoing the _embed_verify add_bad and letting the fastest fake
         # keep winning every race.
-        if (host, full) in _embed_failed:
-            return skip("embed smoke: known fake")
-        if (host, full) not in _embed_verified:
-            sok = await _embed_verify(session, host, full, model, wid=wid)
-            if sok is False:
-                _embed_failed.add((host, full))
-                return skip("failed embed smoke: fake/random vectors")
-            if sok is None:
-                return skip("embed smoke inconclusive")
-            _embed_verified.add((host, full))
+        gate = await _embed_gate(session, host, full, model, wid=wid)
+        if gate is False:
+            return skip("failed embed smoke: fake or no vector")
+        if gate is None:
+            return skip("embed smoke inconclusive")
         t0 = time.time()
         await broadcast_activity(host, model, "trying", f"trying: {host}@{model}", wid=wid)
         try:
@@ -17128,16 +17180,10 @@ async def _embed_text(session, model, text):
     it's skipped and marked bad, and find_servers then routes every consumer around it."""
     for item in find_servers(model):
         host, full = item[1], item[2][0]
-        if (host, full) in _embed_failed:         # confirmed fake earlier this run -> skip
+        # Smoke-screen each host ONCE per run (cached + single-flighted in _embed_gate): a fake
+        # or no-vector host is skipped, an unreachable one is left re-testable for the next call.
+        if await _embed_gate(session, host, full, model) is not True:
             continue
-        if (host, full) not in _embed_verified:
-            ok = await _embed_verify(session, host, full, model)
-            if ok is False:
-                _embed_failed.add((host, full))   # don't re-smoke a known fake this run
-                continue
-            if ok is None:                        # unreachable -> no verdict, re-testable
-                continue
-            _embed_verified.add((host, full))
         try:
             vec = await _embed_one(session, host, full, text)
         except (asyncio.TimeoutError, aiohttp.ClientError, OSError):

@@ -130,6 +130,76 @@ def test_embed_text_none_when_only_fake_hosts(monkeypatch):
     assert asyncio.run(dyva._embed_text(None, "nomic-embed-text", "anything")) is None
 
 
+# ---- no-vector host: smoked ONCE, no-penalty, not re-logged in lockstep -----------------
+# A host that ANSWERS but returns no embedding vector (_embed_one -> None: empty 200, or a 5xx
+# we couldn't read) used to come back as None from _embed_verify, which the callers treated as
+# "unreachable -> re-testable" and never cached. _sem_build fans out SEM_BUILD_CONCURRENCY embed
+# builders over the SAME best-first host list at once, so every builder re-smoked and re-logged
+# the same dead host simultaneously -> the duplicated "embed smoke ... no embedding" feed spam.
+
+
+def test_no_vector_host_smoked_once_across_concurrent_builders(monkeypatch):
+    HOST = "http://novec:1"
+    monkeypatch.setattr(dyva, "find_servers", _fake_servers(HOST))
+    monkeypatch.setattr(dyva, "_embed_verified", set(), raising=False)
+    monkeypatch.setattr(dyva, "_embed_failed", set(), raising=False)
+    monkeypatch.setattr(dyva, "_embed_no_vector", set(), raising=False)
+    monkeypatch.setattr(dyva, "_embed_inflight", {}, raising=False)
+    bad = []
+    monkeypatch.setattr(dyva, "add_bad", lambda host, full, reason="": bad.append(host))
+
+    probes = {"n": 0}
+
+    async def fake_embed_one(session, host, full, text):
+        probes["n"] += 1
+        await asyncio.sleep(0)             # yield so the concurrent builders actually interleave
+        return None                        # host answered, but carried no vector
+    monkeypatch.setattr(dyva, "_embed_one", fake_embed_one)
+
+    smokes = {"n": 0}
+
+    async def fake_broadcast(host, model, status, message, **k):
+        if "no embedding" in (message or ""):
+            smokes["n"] += 1
+    monkeypatch.setattr(dyva, "broadcast_activity", fake_broadcast)
+
+    async def run():
+        return await asyncio.gather(*[
+            dyva._embed_text(None, "nomic-embed-text", f"doc {i}") for i in range(8)
+        ])
+
+    results = asyncio.run(run())
+    assert results == [None] * 8           # no vector from the only host
+    assert bad == []                       # NEVER marked bad — a no-penalty skip
+    assert smokes["n"] == 1                # smoked, and logged, exactly once for all 8 builders
+    assert probes["n"] == 3                # one smoke = 3 probes (A/B/C), not 3 * 8
+
+
+def test_no_vector_host_cached_for_the_run(monkeypatch):
+    HOST = "http://novec:1"
+    monkeypatch.setattr(dyva, "find_servers", _fake_servers(HOST))
+    monkeypatch.setattr(dyva, "_embed_verified", set(), raising=False)
+    monkeypatch.setattr(dyva, "_embed_failed", set(), raising=False)
+    monkeypatch.setattr(dyva, "_embed_no_vector", set(), raising=False)
+    monkeypatch.setattr(dyva, "_embed_inflight", {}, raising=False)
+    monkeypatch.setattr(dyva, "add_bad", lambda *a, **k: None)
+
+    smokes = {"n": 0}
+
+    async def fake_embed_one(session, host, full, text):
+        smokes["n"] += 1
+        return None
+    monkeypatch.setattr(dyva, "_embed_one", fake_embed_one)
+    monkeypatch.setattr(dyva, "broadcast_activity",
+                        lambda *a, **k: asyncio.sleep(0))
+
+    asyncio.run(dyva._embed_text(None, "nomic-embed-text", "a"))
+    asyncio.run(dyva._embed_text(None, "nomic-embed-text", "b"))
+    # Second call hit the per-run cache: no re-smoke (3 probes total, not 6).
+    assert smokes["n"] == 3
+    assert (HOST, "nomic-embed-text:latest") in dyva._embed_no_vector
+
+
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-v"]))
