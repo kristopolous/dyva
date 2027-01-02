@@ -583,6 +583,8 @@ a.host-name:hover{color:var(--accent);text-decoration:underline}
 .hd-row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px solid var(--border);font-size:.84rem}
 .hd-row .hd-k{color:var(--text-dim);flex:0 0 auto}
 .hd-row .hd-v{color:var(--text-2);text-align:right;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:.8rem}
+/* worker detail panel: no row dividers (matches the other cards, which don't rule their rows) */
+#workerDetailBody .hd-row{border-bottom:0}
 .hd-sec{margin:.9em 0 .2em;font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--text-faint)}
 .hd-item{display:flex;justify-content:space-between;gap:10px;font-family:var(--font-mono);font-size:.78rem;padding:2px 0;color:var(--text-2)}
 .hd-model{margin:8px 0}
@@ -1598,6 +1600,10 @@ body.dragging-image .hist-item{cursor:grabbing}
 <div class="card" id="hostDetailCard" style="display:none">
 <h2 class="hd-head"><span id="hostDetailTitle">Host</span><button type="button" class="hd-close" title="Close" aria-label="Close host detail" onclick="closeHostDetailCard()">&times;</button></h2>
 <div class="card-inner"><div id="hostDetailBody"></div></div>
+</div>
+<div class="card" id="workerDetailCard" style="display:none">
+<h2 class="hd-head"><span id="workerDetailTitle">Worker</span><button type="button" class="hd-close" title="Close" aria-label="Close worker detail" onclick="closeWorkerDetailCard()">&times;</button></h2>
+<div class="card-inner"><div id="workerDetailBody"></div></div>
 </div></div>
 </div>
 
@@ -3295,16 +3301,13 @@ function renderWorkers(workers){
     var sub=document.createElement('div');sub.className='worker-sub';
     var kind=w.kind||'text';
     var k=document.createElement('span');k.className='worker-kind kind-'+kind;k.textContent=kind;
-    // Click the kind marker to copy this worker's id (the uuid you'd otherwise hover the
-    // card to read) to the clipboard — flashes "copied" and reverts.
-    k.title='click to copy worker id ('+w.wid+')';
+    // Click the kind marker to open this worker's full detail card: wid (+copy), the real
+    // client src_addr (with an admin "block this source"), and the stats we hold on the job.
+    k.title='worker details (id, source, stats)';
     k.style.cursor='pointer';
     k.addEventListener('click',function(e){
       e.stopPropagation();
-      _copyText(w.wid).then(function(ok){
-        k.textContent=ok?'copied':'copy failed';
-        setTimeout(function(){k.textContent=kind;},900);
-      });
+      openWorkerCard(w);
     });
     sub.appendChild(k);
     // The reasoning-effort level this request asked for, if any — shown for the whole life of
@@ -3702,6 +3705,61 @@ function openWorkerPeek(wid,label,effort){
   ws.onerror=function(){try{ws.close()}catch(e){}};
   ws.onclose=function(){if(_peekWs===ws){_peekWs=null;var m=document.getElementById('wpMeta');if(m&&!_peekDone){m.textContent='(stream closed)';m.className='wp-meta';}}};
 }
+// Full worker card: tapping the kind marker on a worker row opens the worker detail PANEL (a
+// sibling card of the host-detail card, same grid/styling) — wid (+copy), the real client
+// src_addr (normally invisible, recovered from X-Forwarded-For) with a one-tap admin "block"
+// that 403s that source, and the stats we hold on the job. A snapshot, not live (peek is live).
+function _wcAge(s){if(s==null)return '—';s=+s;return s<60?s.toFixed(1)+'s':(s/60).toFixed(1)+'m';}
+function openWorkerCard(w){
+  var card=document.getElementById('workerDetailCard'),body=document.getElementById('workerDetailBody');
+  if(!card||!body)return;
+  var kind=w.kind||'text';
+  var title=document.getElementById('workerDetailTitle');if(title)title.textContent=kind+' worker';
+  function row(k,v){return (v==null||v==='')?'':'<div class="hd-row"><span class="hd-k">'+escHtml(k)+'</span><span class="hd-v">'+v+'</span></div>';}
+  var status=w.done?(w.disconnected?'disconnected':(w.ok===false?'failed':'done')):(w.phase||'running');
+  var h=[];
+  h.push('<div class="hd-badges"><span class="hd-badge">'+escHtml(kind)+'</span><span class="hd-badge">'+escHtml(status)+'</span></div>');
+  h.push('<div class="hd-row"><span class="hd-k">wid</span><span class="hd-v">'+escHtml(w.wid)
+    +' <button type="button" class="hd-retest-btn" id="wcCopyWid">copy</button></span></div>');
+  // The block control is admin-only — a non-admin sees the src address with no control at all
+  // (the server re-checks X-Admin-Key on /block-src regardless; this is just UI gating). Same
+  // rule the host card's manual-flag button uses.
+  var canBlock=(typeof adminKey==='function'&&!!adminKey())
+    &&w.src&&w.src!=='127.0.0.1'&&w.src!=='::1'&&w.src!=='localhost';
+  if(w.src){
+    h.push('<div class="hd-row"><span class="hd-k">src addr</span><span class="hd-v">'+escHtml(w.src)
+      +(canBlock?' <button type="button" class="hd-flag-btn" id="wcBlock" title="blacklist this source — it then gets a terminal go-away status on every request"><span class="hd-flag-ico"><i class="bi bi-slash-circle" aria-hidden="true"></i></span>block</button>':'')
+      +'</span></div>');
+  }else{
+    h.push(row('src addr','<span class="hd-dim">unknown (no X-Forwarded-For)</span>'));
+  }
+  h.push(row('model',escHtml(w.model)));
+  if(w.rmodel)h.push(row('resolved',escHtml(w.rmodel)));
+  if(w.host)h.push(row('host',escHtml(String(w.host).replace(/^https?:\/\//,''))+(w.service?' · '+escHtml(w.service):'')));
+  if(w.effort)h.push(row('effort',escHtml(w.effort)));
+  if(w.title)h.push(row('client',escHtml(w.title)));
+  h.push(row('checked',escHtml(w.checked)+' / '+escHtml(w.total)));
+  if(w.find!=null)h.push(row('find',_wcAge(w.find)));
+  h.push(row('age',_wcAge(w.age)));
+  if(w.ptoks!=null||w.ctoks!=null)h.push(row('tokens',escHtml(w.ptoks==null?'?':w.ptoks)+' in / '+escHtml(w.ctoks==null?'?':w.ctoks)+' out'));
+  if(w.num_ctx)h.push(row('num_ctx',escHtml(w.num_ctx)+(w.truncated?' (truncated)':'')));
+  body.innerHTML=h.join('');
+  card.style.display='';
+  try{card.scrollIntoView({behavior:'smooth',block:'nearest'});}catch(e){}
+  var cp=body.querySelector('#wcCopyWid');
+  if(cp)cp.addEventListener('click',function(){var b=this;_copyText(w.wid).then(function(ok){b.textContent=ok?'copied':'failed';setTimeout(function(){b.textContent='copy';},900);});});
+  var bb=body.querySelector('#wcBlock');
+  if(bb)bb.addEventListener('click',function(){
+    var b=this;if(b.disabled)return;b.disabled=true;b.textContent='blocking…';
+    fetch('block-src?src='+encodeURIComponent(w.src)+'&reason='+encodeURIComponent('worker '+String(w.wid).slice(0,8)),
+          {headers:adminHeaders()}).then(function(r){
+      if(r.status===403){b.textContent='admin only';b.disabled=false;return;}
+      if(!r.ok)throw 0;
+      b.textContent='blocked';b.classList.add('flagged');
+    }).catch(function(){b.textContent='failed';b.disabled=false;});
+  });
+}
+function closeWorkerDetailCard(){var c=document.getElementById('workerDetailCard');if(c)c.style.display='none';}
 function closeWorkerPeek(){
   var ov=document.getElementById('workerPeek');if(ov)ov.classList.remove('open');
   if(_peekTick){clearInterval(_peekTick);_peekTick=null;}

@@ -30,7 +30,7 @@ def _clear_reputation_caches():
 
 
 def _reset_rep_caches(dyva):
-    for name in ("_keys_with_state", "load_incompatible", "load_unreachable"):
+    for name in ("_keys_with_state", "load_incompatible", "load_unreachable", "load_blacklist"):
         fn = getattr(dyva, name, None)
         cache = getattr(fn, "cache", None)
         if cache is not None:

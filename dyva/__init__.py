@@ -1759,6 +1759,8 @@ def _worker_snapshot():
             "kind": w.get("kind") or "text",
             "service": w.get("service"),
             "effort": w.get("effort"),   # requested reasoning_effort, shown on the card + peek
+            "src": w.get("src"),         # real client src_addr, for the worker card + block button
+            "title": w.get("title"),     # calling app's X-Title, surfaced on the card
 
             "done": bool(done),
             "ok": w.get("ok"),
@@ -1930,7 +1932,7 @@ def _client_title(request):
 
 
 async def _register_worker(model, total, stop, phase=None, host=None, kind="text",
-                           title=None, effort=None):
+                           title=None, effort=None, src=None):
     wid = _new_wid()
     _trim_done_workers()
     if len(_workers) >= _WORKERS_MAX:
@@ -1952,6 +1954,10 @@ async def _register_worker(model, total, stop, phase=None, host=None, kind="text
         "service": service_of(host) if host else None,
         "title": title,          # calling app's X-Title, if it sent one
         "effort": effort,        # reasoning_effort the client asked for, if any (for the peek)
+        # The request's real client src_addr (leftmost X-Forwarded-For behind the proxy), from the
+        # middleware's ContextVar when not passed explicitly. Shown on the worker card, and the
+        # handle on the "block this source" button. None for internal/background workers.
+        "src": src if src is not None else _CUR_SRC.get(),
         "found": None,
         "done": None,
         "ok": None,
@@ -3262,6 +3268,13 @@ def _get_db():
             "voices TEXT, spec TEXT, checked REAL NOT NULL, "
             "rev INTEGER NOT NULL DEFAULT 0, "
             "PRIMARY KEY(host, capability))")
+        # Admin src_addr blacklist: client IPs (the real client from _real_client_ip — the
+        # leftmost X-Forwarded-For hop behind the proxy) that get a terminal "go away" HTTP status
+        # on every request instead of being served. The admin's off switch for a spamming bot.
+        # `src` PRIMARY KEY is the lookup index. Additive/reversible: unblock deletes the row.
+        _status_db.execute(
+            "CREATE TABLE IF NOT EXISTS src_blacklist("
+            "src TEXT PRIMARY KEY, reason TEXT, added_by TEXT, added_at REAL)")
         try:
             _status_db.execute("ALTER TABLE host_nodes ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
@@ -26930,6 +26943,109 @@ def _real_client_ip(remote, xff):
     return remote
 
 
+# ---- admin src_addr blacklist -------------------------------------------------------------
+# An admin's off switch for a spamming bot: blacklist its client IP and every request from it
+# gets a random terminal "go away" status instead of being served. The codes are the ones a
+# well-behaved bot is built to quit on (401 auth, 403 forbidden, 404 gone-missing, 410 Gone);
+# picked at random per request so a dumb crawler meets a varied wall and gives up. localhost is
+# never blocked (the operator/dashboard on the box can't be locked out). Spoofability caveat:
+# this keys on the leftmost X-Forwarded-For hop, so it only holds if the proxy OVERWRITES that
+# header (not appends) — otherwise a client could forge it; fine for a dumb bot, harden later.
+_GOAWAY_CODES = (401, 403, 404, 410)
+
+# The current request's real client src, stashed by _blacklist_mw so _register_worker can stamp
+# it on the worker record without threading `remote` through every handler. A ContextVar is
+# copied into the race's child tasks, and defaults to None off the request path (background jobs).
+_CUR_SRC = contextvars.ContextVar("dyva_src", default=None)
+
+
+@cachetools.cached(cachetools.TTLCache(maxsize=1, ttl=REPUTATION_CACHE_TTL), lock=_rep_cache_lock)
+def load_blacklist():
+    """Set of blacklisted client src_addrs (exact IPs). TTL-cached so the per-request middleware
+    check is a set lookup, not a sqlite hit on every request."""
+    return {r[0] for r in _get_db().execute("SELECT src FROM src_blacklist").fetchall()}
+
+
+def _clear_blacklist_cache():
+    with contextlib.suppress(Exception):
+        load_blacklist.cache.clear()
+
+
+def add_to_blacklist(src, reason=None, by=None):
+    src = (src or "").strip()
+    if not src:
+        return False
+    db = _get_db()
+    db.execute("INSERT OR REPLACE INTO src_blacklist(src, reason, added_by, added_at) "
+               "VALUES(?,?,?,?)", (src, reason, by, time.time()))
+    db.commit()
+    _clear_blacklist_cache()
+    return True
+
+
+def remove_from_blacklist(src):
+    src = (src or "").strip()
+    if not src:
+        return
+    db = _get_db()
+    db.execute("DELETE FROM src_blacklist WHERE src=?", (src,))
+    db.commit()
+    _clear_blacklist_cache()
+
+
+def _goaway_response():
+    # Bland, body-less terminal status — an adversary gets nothing to see and a reason to stop.
+    return web.Response(status=random.choice(_GOAWAY_CODES))
+
+
+@web.middleware
+async def _blacklist_mw(request, handler):
+    src = _real_client_ip(request.remote, request.headers.get("X-Forwarded-For"))
+    _CUR_SRC.set(src)
+    if src and src not in ("127.0.0.1", "::1", "localhost") and src in load_blacklist():
+        return _goaway_response()
+    return await handler(request)
+
+
+async def handle_block_src(request):
+    gate = _check_admin(request)
+    if gate:
+        return gate
+    src = (request.query.get("src") or "").strip()
+    if not src:
+        return web.json_response({"error": "src is required"}, status=400)
+    # Can't block the address you're calling from — the classic self-lockout, especially a remote
+    # admin behind the proxy whose own IP isn't localhost.
+    own = _real_client_ip(request.remote, request.headers.get("X-Forwarded-For"))
+    if src == own:
+        return web.json_response({"error": "refusing to blacklist your own address"}, status=400)
+    reason = (request.query.get("reason") or "").strip() or None
+    add_to_blacklist(src, reason=reason, by=own)
+    log.warning(f"src blacklisted: {src} (by {own}, reason={reason!r})")
+    return web.json_response({"ok": True, "src": src})
+
+
+async def handle_unblock_src(request):
+    gate = _check_admin(request)
+    if gate:
+        return gate
+    src = (request.query.get("src") or "").strip()
+    if not src:
+        return web.json_response({"error": "src is required"}, status=400)
+    remove_from_blacklist(src)
+    return web.json_response({"ok": True, "src": src})
+
+
+async def handle_blacklist(request):
+    gate = _check_admin(request)
+    if gate:
+        return gate
+    rows = _get_db().execute(
+        "SELECT src, reason, added_by, added_at FROM src_blacklist ORDER BY added_at DESC").fetchall()
+    return web.json_response({"blacklist": [
+        {"src": s, "reason": r, "added_by": b, "added_at": t} for s, r, b, t in rows]})
+
+
 def _hide_dyva_404(hide_on, remote, xff, ua, path):
     # True when "hide dyva" should answer a WEB PAGE request with an empty 404. `path` is
     # already BASE_PATH-stripped. Decided on the REAL client (not the proxy): localhost
@@ -27441,7 +27557,10 @@ async def handle_mcp_get(request):
 
 def make_app():
     app = web.Application(client_max_size=128 * 1024 * 1024,
-                          middlewares=[_hide_dyva_mw])
+                          # _blacklist_mw first: a blacklisted src gets a terminal "go away"
+                          # status before any other work (and it stamps the request's src for the
+                          # worker card). _hide_dyva_mw then applies the hide-dyva 404 policy.
+                          middlewares=[_blacklist_mw, _hide_dyva_mw])
 
     async def on_startup(app):
         app["session"] = aiohttp.ClientSession(
@@ -27577,6 +27696,11 @@ def make_app():
     swagger.add_get("/skip-worker", handle_skip_worker)
     swagger.add_get("/flag-worker", handle_flag_worker)
     swagger.add_get("/favor-worker", handle_favor_worker)
+    # Admin src_addr blacklist (off switch for a spamming bot): add / remove / list. GET so the
+    # dashboard's "block this source" button (and a quick curl) can hit them; admin-gated inside.
+    swagger.add_get("/block-src", handle_block_src)
+    swagger.add_get("/unblock-src", handle_unblock_src)
+    swagger.add_get("/blacklist", handle_blacklist)
     swagger.add_get("/api/tags", handle_api_tags)
     swagger.add_get("/api/ps", handle_api_ps)
     swagger.add_get("/api/version", handle_api_version)
