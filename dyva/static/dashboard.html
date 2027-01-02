@@ -3726,9 +3726,10 @@ function openWorkerCard(w){
   // rule the host card's manual-flag button uses.
   var canBlock=(typeof adminKey==='function'&&!!adminKey())
     &&w.src&&w.src!=='127.0.0.1'&&w.src!=='::1'&&w.src!=='localhost';
+  var BLKICO='<span class="hd-flag-ico"><i class="bi bi-slash-circle" aria-hidden="true"></i></span>';
   if(w.src){
     h.push('<div class="hd-row"><span class="hd-k">src addr</span><span class="hd-v">'+escHtml(w.src)
-      +(canBlock?' <button type="button" class="hd-flag-btn" id="wcBlock" title="blacklist this source — it then gets a terminal go-away status on every request"><span class="hd-flag-ico"><i class="bi bi-slash-circle" aria-hidden="true"></i></span>block</button>':'')
+      +(canBlock?' <button type="button" class="hd-flag-btn'+(w.blocked?' flagged':'')+'" id="wcBlock" title="blacklist this source (tap again to unblock)">'+BLKICO+(w.blocked?'blocked':'block')+'</button>':'')
       +'</span></div>');
   }else{
     h.push(row('src addr','<span class="hd-dim">unknown (no X-Forwarded-For)</span>'));
@@ -3750,12 +3751,17 @@ function openWorkerCard(w){
   if(cp)cp.addEventListener('click',function(){var b=this;_copyText(w.wid).then(function(ok){b.textContent=ok?'copied':'failed';setTimeout(function(){b.textContent='copy';},900);});});
   var bb=body.querySelector('#wcBlock');
   if(bb)bb.addEventListener('click',function(){
-    var b=this;if(b.disabled)return;b.disabled=true;b.textContent='blocking…';
-    fetch('block-src?src='+encodeURIComponent(w.src)+'&reason='+encodeURIComponent('worker '+String(w.wid).slice(0,8)),
-          {headers:adminHeaders()}).then(function(r){
+    var b=this;if(b.disabled)return;
+    var blocking=!b.classList.contains('flagged');   // not yet blocked -> block; else unblock
+    b.disabled=true;b.textContent=blocking?'blocking…':'unblocking…';
+    var ep=blocking?'block-src':'unblock-src';
+    var q='src='+encodeURIComponent(w.src)+(blocking?'&reason='+encodeURIComponent('worker '+String(w.wid).slice(0,8)):'');
+    fetch(ep+'?'+q,{headers:adminHeaders()}).then(function(r){
       if(r.status===403){b.textContent='admin only';b.disabled=false;return;}
       if(!r.ok)throw 0;
-      b.textContent='blocked';b.classList.add('flagged');
+      b.disabled=false;
+      if(blocking){b.classList.add('flagged');b.innerHTML=BLKICO+'blocked';}
+      else{b.classList.remove('flagged');b.innerHTML=BLKICO+'block';}
     }).catch(function(){b.textContent='failed';b.disabled=false;});
   });
 }

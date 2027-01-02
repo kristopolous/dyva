@@ -1739,6 +1739,7 @@ def _new_wid():
 
 def _worker_snapshot():
     now = time.time()
+    bl = load_blacklist()          # so the card's block button opens in the right state
     out = []
     for w in _workers.values():
         done = w.get("done")
@@ -1760,6 +1761,7 @@ def _worker_snapshot():
             "service": w.get("service"),
             "effort": w.get("effort"),   # requested reasoning_effort, shown on the card + peek
             "src": w.get("src"),         # real client src_addr, for the worker card + block button
+            "blocked": bool(w.get("src") and w.get("src") in bl),   # src already blacklisted?
             "title": w.get("title"),     # calling app's X-Title, surfaced on the card
 
             "done": bool(done),
