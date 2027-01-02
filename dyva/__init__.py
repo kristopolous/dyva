@@ -3664,6 +3664,15 @@ _STRUCTURAL_FAIL_RE = re.compile(
     # HTTP 401") — match BOTH so an auth-gated image host is excluded just like a text one.
     r"|status 40[13]\b"
     r"|HTTP 40[13]\b"
+    # Closed/bespoke product gateway: reuses the OpenAI /v1/chat/completions path but demands an
+    # app-specific request field we don't (and can't) send — ByteDance volcengine/Doubao answers
+    # "metadata is required", then "metadata.scene is required" (a fixed product enum), then
+    # "metadata.user_id is required". Our payload is standard and correct, so this is a closed
+    # endpoint, not our bad packet: permanent for us -> record once and hard-exclude so we stop
+    # re-probing (and re-logging) it every request. Keyed on the NON-standard field name `metadata`
+    # (which the chat probe never sends), so a 400 about a STANDARD field ("messages is required")
+    # — which would be OUR bug to fix, not a reason to drop the host — is deliberately NOT matched.
+    r"|(?i:\bmetadata(?:\.\w+)?\s+is\s+(?:required|invalid)\b)"
     # STT host incapabilities (speech-to-text race): a build/model that can NEVER serve audio.
     # "must have a 'type' field ... 'text' or 'image_url'" = no input_audio support; vllm[audio] =
     # vllm built without audio; asr_model = model-less fish; "invalid model identifier" = the audio
@@ -11852,19 +11861,19 @@ async def _quick_probe(session, host, full, model_in, tools=None, grade=True, tr
                 f"quick test: {host}@{model_in} - {full} does not support tool-calling",
                 duration=time.time() - start, wid=wid)
             return None, detail
-        # Do NOT condemn the machine for a REQUEST-level rejection. A 400 is our own
-        # payload or a model that won't load ("Invalid 'messages' in payload", "Failed
-        # to load model", "No models loaded"); a 503 is a busy host; a 500 "loading
-        # model" is a cold start. None of those mean the MACHINE is bad, and marking
-        # them bad here was condemning hosts that should have passed. Inconclusive ->
-        # skip, no penalty, still re-testable. Anything else keeps the bad mark.
-        benign = (resp.status in (400, 503)) or ("loading model" in body.lower())
         # A STRUCTURAL failure (the host lists a model it doesn't actually have — "model '…' not
-        # found", "no such model", …) is PERMANENT, so record it even on the race's grade=False
-        # inline probe: load_incompatible() then hard-excludes the pair and we stop re-probing it
-        # every request. ("Once is enough" — unlike a transient failure, which grade=False skips so
-        # the host stays re-testable.)
+        # found", "no such model"; a closed gateway demanding a non-standard field — "metadata is
+        # required") is PERMANENT, so record it even on the race's grade=False inline probe:
+        # load_incompatible() then hard-excludes the pair and we stop re-probing it every request.
+        # ("Once is enough" — unlike a transient failure, which grade=False skips so the host stays
+        # re-testable.)
         structural = bool(_STRUCTURAL_FAIL_RE.search(detail or ""))
+        # Do NOT condemn the machine for a transient REQUEST-level rejection. A plain 400 is our own
+        # payload or a model that won't load ("Invalid 'messages' in payload", "Failed to load
+        # model", "No models loaded"); a 503 is a busy host; a 500 "loading model" is a cold start.
+        # None of those mean the MACHINE is bad -> inconclusive, skip, no penalty, still re-testable.
+        # But a STRUCTURAL 400 is permanent (above), so it is NOT benign — it records and excludes.
+        benign = (not structural) and ((resp.status in (400, 503)) or ("loading model" in body.lower()))
         if not benign and (grade or structural):
             add_bad(host, full, reason=f"smoke: {detail}")
         await broadcast_activity(host, model_in, "warming" if benign else "failed",
